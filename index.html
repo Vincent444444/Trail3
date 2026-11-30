@@ -49,6 +49,10 @@ canvas{width:100%;height:110px;background:var(--card);border:1px solid var(--lin
     <label>Dénivelé positif visé (m)<input id="dp" type="number" inputmode="numeric" value="500" min="50" max="5000" step="50"></label>
     <label>Calcul (s)<input id="sec" type="number" inputmode="numeric" value="20" min="5" max="300" step="5"></label>
   </div>
+  <div class="row">
+    <label>Distance min (km)<input id="kmin" type="number" inputmode="decimal" value="10" min="1" max="60" step="0.5"></label>
+    <label>Distance max (km)<input id="kmax" type="number" inputmode="decimal" value="20" min="1" max="60" step="0.5"></label>
+  </div>
   <label>Repasser par le même chemin
     <select id="rep">
       <option value="0" selected>0 % : jamais (boucle franche)</option>
@@ -345,7 +349,8 @@ const REP_W = 0.6; // coût d'un mètre repassé dans le choix des tronçons
 
 // Cherche des boucles qui atteignent le D+ visé et garde, pour chaque longueur (par tranche
 // de 250 m), la meilleure. Le curseur de distance de l'interface parcourt ces variantes.
-function makeSearcher(g, targetUp, roadW, repFrac, Lcap) {
+function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin) {
+  Lmin = Lmin || 0;
   const adj = g.adj, E = g.edges, start = g.start, strict = !(repFrac > 0);
   if (!adj.has(start)) throw new Error("Le point de départ n'est relié à aucun chemin.");
   const back = dijkstraAll(g, start), rnd = mulberry32(7);
@@ -376,6 +381,7 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap) {
       const full = cancelSpurs(seq.concat(ret));
       if (full.length < 2) return false;
       const [up, dn, len, road, rp] = evalSeq(g, full);
+      if (len < Lmin) return false; // sous la distance minimale : on continue d'avancer
       if (up > S.bestUpVal) { S.bestUpVal = up; S.bestUpSeq = full; }
       if (up < targetUp) return false;
       S.found++;
@@ -619,11 +625,10 @@ async function fetchElevations(samples, onProgress) {
 
 let stopRequested = false;
 
-async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, maxLen, setMsg, onSearch) {
+async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, minLen, maxLen, setMsg, onSearch) {
   const T0 = performance.now();
   const el = () => Math.round((performance.now() - T0) / 1000) + ' s';
-  const radius = Math.round(radiusKm * 1000); let Lcap = Math.min(40000, 4 * radius);
-  if (maxLen) Lcap = Math.min(Lcap, maxLen);
+  const radius = Math.round(radiusKm * 1000), Lcap = Math.min(60000, maxLen);
   setMsg('1/3 Chemins autour du départ (rayon ' + radiusKm + ' km)…');
   const tick = setInterval(() => {
     const s = Math.round((performance.now() - T0) / 1000);
@@ -637,7 +642,7 @@ async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, ma
   setMsg('2/3 ' + g.samples.size + ' altitudes à récupérer (' + el() + ')…');
   const ele = await fetchElevations(g.samples, (a, b) => setMsg('2/3 Altitudes : ' + a + ' / ' + b + ' (' + el() + ')'));
   attachElevations(g, ele);
-  const S = makeSearcher(g, targetUp, roadW, repFrac, Lcap);
+  const S = makeSearcher(g, targetUp, roadW, repFrac, Lcap, minLen);
   stopRequested = false; onSearch(true);
   const t0 = performance.now(); let last = t0;
   while (!stopRequested && performance.now() - t0 < seconds * 1000) {
@@ -653,7 +658,7 @@ async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, ma
   onSearch(false);
   const list = S.list();
   if (!list.length) {
-    if (!S.bestUpSeq) throw new Error('Aucune boucle trouvée. Change le départ, agrandis la zone ou allonge le temps de calcul.');
+    if (!S.bestUpSeq) throw new Error('Aucune boucle trouvée entre ' + (minLen / 1000) + ' et ' + (maxLen / 1000) + ' km. Élargis la plage de distance, agrandis la zone, change le départ ou allonge le temps de calcul.');
     return { reached: false, startMoved: Math.round(g.startDist), list: [{}], render: () => summarize(g, S.bestUpSeq) };
   }
   return { reached: true, startMoved: Math.round(g.startDist), list, render: i => summarize(g, list[i].seq) };
@@ -733,7 +738,9 @@ $('gpx').onchange = async () => {
     map.fitBounds(refLine.getBounds(), { padding: [30, 30] });
     setStart(L.latLng(ref.pts[0][0], ref.pts[0][1]));
     $('dp').value = Math.ceil(ref.up);
-    $('msg').textContent = 'Ta sortie : ' + (ref.dist / 1000).toFixed(1) + ' km, D+ ' + Math.round(ref.up) + ' m (mesuré comme l\'outil). Lance la recherche : elle cherchera plus de D+ sur au plus la même distance.';
+    $('kmax').value = Math.ceil(ref.dist * 1.03 / 100) / 10;
+    $('kmin').value = Math.floor(ref.dist * 0.85 / 500) / 2;
+    $('msg').textContent = 'Ta sortie : ' + (ref.dist / 1000).toFixed(1) + ' km, D+ ' + Math.round(ref.up) + ' m (mesuré comme l\'outil). J\'ai réglé la distance entre ' + $('kmin').value + ' et ' + $('kmax').value + ' km (modifiable). Lance la recherche : elle cherchera plus de D+ dans cette plage.';
   } catch (e) { ref = null; $('msg').className = 'err'; $('msg').textContent = e.message; }
 };
 
@@ -754,11 +761,13 @@ function show(i) {
 }
 
 $('go').onclick = async () => {
+  const kmin = +$('kmin').value, kmax = +$('kmax').value;
+  if (!(kmax > 0) || !(kmin >= 0) || kmin > kmax) { $('msg').className = 'err'; $('msg').textContent = 'La distance min doit être inférieure à la distance max : corrige les deux champs.'; return; }
   const ll = marker.getLatLng(); let lock = null;
   $('go').disabled = true; $('msg').className = ''; $('distbox').hidden = true;
   try { if (navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); } catch (e) {}
   try {
-    res = await compute(ll.lat, ll.lng, +$('dp').value, +$('road').value, +$('sec').value, +$('zone').value, +$('rep').value, ref ? ref.dist * 1.03 : 0,
+    res = await compute(ll.lat, ll.lng, +$('dp').value, +$('road').value, +$('sec').value, +$('zone').value, +$('rep').value, kmin * 1000, kmax * 1000,
       m => { $('msg').className = ''; $('msg').textContent = m; }, on => { $('stop').hidden = !on; });
     res.fit = true;
     const n = res.list.length;
