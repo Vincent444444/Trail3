@@ -51,8 +51,9 @@ canvas{width:100%;height:110px;background:var(--card);border:1px solid var(--lin
   </div>
   <label>Repasser par le même chemin
     <select id="rep">
-      <option value="0" selected>Jamais (boucle franche)</option>
-      <option value="0.1">Un peu : parties communes (10 % max)</option>
+      <option value="0" selected>0 % : jamais (boucle franche)</option>
+      <option value="0.15">15 % maximum</option>
+      <option value="0.3">30 % maximum</option>
     </select>
   </label>
   <label>Zone de recherche
@@ -504,7 +505,7 @@ const CACHE_KEY = 'trail_elev_v1';
 try { for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem(CACHE_KEY) || '{}'))) elevCache.set(k, v); } catch (e) {}
 function saveElevCache() {
   try {
-    if (elevCache.size > 80000) elevCache.clear();
+    if (elevCache.size > 60000) elevCache.clear();
     localStorage.setItem(CACHE_KEY, JSON.stringify(Object.fromEntries(elevCache)));
   } catch (e) {}
 }
@@ -530,15 +531,30 @@ async function fetchJson(url, ms) {
   finally { clearTimeout(t); }
 }
 
+// L'IGN accepte environ 5 requêtes par seconde : toutes les requêtes passent par une même file.
+let IGN_GAP = 260, ignNext = 0;
+async function ignSlot() {
+  const now = performance.now(), t = Math.max(now, ignNext);
+  ignNext = t + IGN_GAP;
+  if (t > now) await sleep(t - now);
+}
+
 async function ignBatch(pts) {
   const p = new URLSearchParams({ lon: pts.map(x => x[1].toFixed(5)).join('|'), lat: pts.map(x => x[0].toFixed(5)).join('|'),
     resource: 'ign_rge_alti_wld', zonly: 'true' });
   let err;
-  for (let k = 0; k < 2; k++) {
+  for (let k = 0; k < 6; k++) {
+    await ignSlot();
     try {
-      const j = await fetchJson('https://data.geopf.fr/altimetrie/1.0/calcul/alti/rest/elevation.json?' + p, 10000);
+      const j = await fetchJson('https://data.geopf.fr/altimetrie/1.0/calcul/alti/rest/elevation.json?' + p, 15000);
       return j.elevations.map(v => (v === null || v < -1000) ? null : +v);
-    } catch (e) { err = e; await sleep(600 * (k + 1)); }
+    } catch (e) {
+      err = e;
+      if (!/429|502|503|504|délai|fetch/.test(e.message) && k >= 1) break; // erreur durable : on abandonne
+      const pause = 1000 * (k + 1);
+      ignNext = Math.max(ignNext, performance.now() + pause); // tout le monde ralentit
+      await sleep(pause);
+    }
   }
   throw err;
 }
@@ -568,33 +584,36 @@ async function fetchElevations(samples, onProgress) {
     const k = c[0].toFixed(5) + ',' + c[1].toFixed(5);
     if (elevCache.has(k)) out.set(id, elevCache.get(k)); else todo.push(id);
   }
-  const B = 200, batches = [];
+  const B = 150, batches = [];
   for (let i = 0; i < todo.length; i += B) batches.push(todo.slice(i, i + B));
-  let done = 0, next = 0, ignErr = '', ignOff = false; // ignOff : l'IGN a échoué, on passe au secours
+  let done = 0, next = 0, ignErr = '', ignOff = false, failure = null; // ignOff : l'IGN a échoué, on passe au secours
   async function worker() {
-    while (next < batches.length) {
-      const ids = batches[next++], pts = ids.map(i => samples.get(i));
-      let vals;
-      vals = ids.map(() => null);
-      if (!ignOff) { try { vals = await ignBatch(pts); } catch (e) { ignErr = e.message; ignOff = true; } }
-      const miss = vals.map((v, j) => v === null ? j : -1).filter(j => j >= 0);
-      for (let s = 0; s < miss.length; s += 100) {
-        const sub = miss.slice(s, s + 100);
-        let got;
-        try { got = await otdBatch(sub.map(j => pts[j])); }
-        catch (e) { throw new Error("Service d'altitude indisponible (IGN : " + (ignErr || 'ok') + ' ; secours : ' + e.message + ')'); }
-        sub.forEach((j, q) => { vals[j] = got[q]; });
+    try {
+      while (next < batches.length && !failure) {
+        const ids = batches[next++], pts = ids.map(i => samples.get(i));
+        let vals = ids.map(() => null);
+        if (!ignOff) { try { vals = await ignBatch(pts); } catch (e) { ignErr = e.message; ignOff = true; } }
+        const miss = vals.map((v, j) => v === null ? j : -1).filter(j => j >= 0);
+        for (let s = 0; s < miss.length; s += 100) {
+          const sub = miss.slice(s, s + 100);
+          let got;
+          try { got = await otdBatch(sub.map(j => pts[j])); }
+          catch (e) { throw new Error("Service d'altitude surchargé (IGN : " + (ignErr || 'ok') + ' ; secours : ' + e.message + '). Relance dans une minute : les altitudes déjà récupérées sont conservées.'); }
+          sub.forEach((j, q) => { vals[j] = got[q]; });
+        }
+        ids.forEach((id, j) => {
+          if (vals[j] === null || vals[j] === undefined) throw new Error("Altitude introuvable pour une partie de la zone.");
+          out.set(id, vals[j]);
+          const c = samples.get(id); elevCache.set(c[0].toFixed(5) + ',' + c[1].toFixed(5), vals[j]);
+        });
+        done += ids.length; onProgress(done, todo.length);
+        if (next % 8 === 0) saveElevCache();
       }
-      ids.forEach((id, j) => {
-        if (vals[j] === null || vals[j] === undefined) throw new Error("Altitude introuvable pour une partie de la zone.");
-        out.set(id, vals[j]);
-        const c = samples.get(id); elevCache.set(c[0].toFixed(5) + ',' + c[1].toFixed(5), vals[j]);
-      });
-      done += ids.length; onProgress(done, todo.length);
-    }
+    } catch (e) { failure = failure || e; }
   }
-  await Promise.all([worker(), worker(), worker()]);
-  saveElevCache();
+  try { await Promise.all([worker(), worker(), worker()]); }
+  finally { saveElevCache(); }
+  if (failure) throw failure;
   return out;
 }
 
@@ -614,7 +633,7 @@ async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, ma
   try { osm = await fetchOSM(lat, lon, radius); } finally { clearInterval(tick); }
   setMsg('1/3 Tri des chemins (' + el() + ')…');
   await new Promise(r => setTimeout(r));
-  const g = buildGraph(osm, lat, lon, 80, radius * 1.5, true); // impasses toujours retirées
+  const g = buildGraph(osm, lat, lon, radiusKm >= 8 ? 100 : 80, radius * 1.5, true); // impasses toujours retirées
   setMsg('2/3 ' + g.samples.size + ' altitudes à récupérer (' + el() + ')…');
   const ele = await fetchElevations(g.samples, (a, b) => setMsg('2/3 Altitudes : ' + a + ' / ' + b + ' (' + el() + ')'));
   attachElevations(g, ele);
