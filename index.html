@@ -53,6 +53,7 @@ canvas{width:100%;height:110px;background:var(--card);border:1px solid var(--lin
     <label>Distance min (km)<input id="kmin" type="number" inputmode="decimal" value="10" min="1" max="60" step="0.5"></label>
     <label>Distance max (km)<input id="kmax" type="number" inputmode="decimal" value="20" min="1" max="60" step="0.5"></label>
   </div>
+  <div id="zonehint" class="hint"></div>
   <label>Repasser par le même chemin
     <select id="rep">
       <option value="0" selected>0 % : jamais (boucle franche)</option>
@@ -60,11 +61,11 @@ canvas{width:100%;height:110px;background:var(--card);border:1px solid var(--lin
       <option value="0.3">30 % maximum</option>
     </select>
   </label>
-  <label>Zone de recherche
-    <select id="zone">
-      <option value="3">Proche : 3 km autour du départ (rapide)</option>
-      <option value="5" selected>Moyenne : 5 km</option>
-      <option value="8">Large : 8 km (plus lent)</option>
+  <label>Occuper la zone de recherche
+    <select id="spread">
+      <option value="1" selected>Au maximum (évite de tourner en rond)</option>
+      <option value="0.5">Moyennement</option>
+      <option value="0">Peu importe</option>
     </select>
   </label>
   <label>Évitement des routes <span id="rv">fort</span><input id="road" type="range" min="0" max="1" step="0.05" value="0.3"></label>
@@ -345,12 +346,47 @@ function cancelSpurs(seq) {
   return out;
 }
 
+// Étendue : mesure à quel point un tracé occupe la zone au lieu de tourner dans le même secteur.
+// Deux idées : (1) combien de carrés de 250 m il traverse par rapport à sa longueur,
+// (2) jusqu'où il s'éloigne du départ par rapport à ce que sa longueur et la zone permettent.
+const CELL = 250;
+function prepSpread(g) {
+  if (g._sp) return g._sp;
+  const c0 = g.coord.get(g.start), kx = 111320 * Math.cos(c0[0] * Math.PI / 180), nr = new Map();
+  const rOf = n => {
+    let r = nr.get(n);
+    if (r === undefined) { const c = g.coord.get(n); r = Math.hypot((c[1] - c0[1]) * kx, (c[0] - c0[0]) * 111320); nr.set(n, r); }
+    return r;
+  };
+  const cellOf = n => {
+    const c = g.coord.get(n);
+    return (Math.floor((c[1] - c0[1]) * kx / CELL) + 512) * 1024 + Math.floor((c[0] - c0[0]) * 111320 / CELL) + 512;
+  };
+  for (const e of g.edges) {
+    const cs = new Set(); let rm = 0;
+    for (const n of e.nodes) { cs.add(cellOf(n)); const r = rOf(n); if (r > rm) rm = r; }
+    e.cells = [...cs]; e.rmax = rm;
+  }
+  g._sp = { rOf, startCell: cellOf(g.start) };
+  return g._sp;
+}
+
+function spreadOf(g, seq, len) {
+  prepSpread(g);
+  const cs = new Set(); let rm = 0;
+  for (const [ei] of seq) { const e = g.edges[ei]; for (const k of e.cells) cs.add(k); if (e.rmax > rm) rm = e.rmax; }
+  const eff = Math.min(1, cs.size * CELL / Math.max(len, 1));
+  const ext = Math.min(1, rm / Math.max(1, Math.min(g.R || Infinity, len / 2)));
+  return { v: 0.5 * eff + 0.5 * ext, eff, ext, rmax: rm, n: cs.size };
+}
+
 const REP_W = 0.6; // coût d'un mètre repassé dans le choix des tronçons
 
 // Cherche des boucles qui atteignent le D+ visé et garde, pour chaque longueur (par tranche
 // de 250 m), la meilleure. Le curseur de distance de l'interface parcourt ces variantes.
-function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin) {
-  Lmin = Lmin || 0;
+function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet) {
+  Lmin = Lmin || 0; spreadSet = spreadSet || 0;
+  const SP = prepSpread(g), rOf = SP.rOf;
   const adj = g.adj, E = g.edges, start = g.start, strict = !(repFrac > 0);
   if (!adj.has(start)) throw new Error("Le point de départ n'est relié à aucun chemin.");
   const back = dijkstraAll(g, start), rnd = mulberry32(7);
@@ -373,8 +409,9 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin) {
   S.step = function () {
     S.it++;
     const temp = temps[Math.floor(rnd() * temps.length)];
+    const sw = spreadSet * [1, 0.6, 0.3][Math.floor(rnd() * 3)]; // intensité variable d'une boucle à l'autre : garde de la variété
     let cur = start, dist = 0, rep = 0, upEst = 0, ok = 0, n = 0, lastEi = -1;
-    const visited = new Set([start]), cnt = new Map(), seq = [];
+    const visited = new Set([start]), cnt = new Map(), seq = [], cellSet = new Set([SP.startCell]);
     const attempt = () => {
       const ret = tryFinish(cur, visited, cnt, dist, rep, lastEi);
       if (!ret) return false;
@@ -385,8 +422,9 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin) {
       if (up > S.bestUpVal) { S.bestUpVal = up; S.bestUpSeq = full; }
       if (up < targetUp) return false;
       S.found++;
-      const key = Math.round(len / 250), q = up - roadW * road - REP_W * rp, old = S.pool.get(key);
-      if (!old || q > old.q) S.pool.set(key, { seq: full, len, up, dn, road, rp, q });
+      const sp = spreadOf(g, full, len), base = Math.max(up - roadW * road - REP_W * rp, 0.1);
+      const key = Math.round(len / 250), q = base * (1 - spreadSet + spreadSet * sp.v), old = S.pool.get(key);
+      if (!old || q > old.q) S.pool.set(key, { seq: full, len, up, dn, road, rp, q, sp: sp.v });
       return true;
     };
     for (;;) {
@@ -400,6 +438,11 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin) {
           if (strict && (v === start || visited.has(v))) continue;
           const up = fw ? e.upf : e.upb, dn = fw ? e.dnf : e.dnb;
           s = (up + 0.4 * dn - roadW * e.road) / Math.max(L, 40) * 100;
+          if (sw > 0) {
+            let nw = 0; for (const k of e.cells) if (!cellSet.has(k)) nw++;
+            s += sw * 8 * (2 * nw / e.cells.length - 1);                       // préfère les secteurs pas encore visités
+            if (dist < 0.4 * Lcap) s += sw * 5 * (rOf(v) - rOf(cur)) / Math.max(L, 40); // au début, s'éloigne du départ
+          }
         } else {
           if (strict || rep + L > repFrac * (dist + L) + 150) continue;
           s = -(REP_W * L + roadW * e.road) / Math.max(L, 40) * 100;
@@ -414,6 +457,7 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin) {
       for (; k < ws.length - 1; k++) { r -= ws[k]; if (r <= 0) break; }
       const [, ei, v, fw, L, c] = cands[k];
       seq.push([ei, fw]); cnt.set(ei, c + 1); visited.add(v); dist += L; cur = v; n++; lastEi = ei;
+      for (const k of E[ei].cells) cellSet.add(k);
       if (c > 0) rep += L; else upEst += fw ? E[ei].upf : E[ei].upb;
       if (upEst >= 0.6 * targetUp && (ok === 0 || n % 2 === 0) && attempt()) ok++;
     }
@@ -450,7 +494,7 @@ function toGpx(pts) {
 }
 
 function summarize(g, seq) {
-  const pts = routePoints(g, seq), [up, dn, len, road, rep, upT] = evalSeq(g, seq);
+  const pts = routePoints(g, seq), [up, dn, len, road, rep, upT] = evalSeq(g, seq), sp = spreadOf(g, seq, len);
   const prof = []; let d = 0;
   pts.forEach((p, i) => { if (i) d += hav(pts[i - 1][0], pts[i - 1][1], p[0], p[1]); prof.push([d / 1000, p[2]]); });
   const step = Math.max(1, Math.floor(prof.length / 300));
@@ -462,7 +506,7 @@ function summarize(g, seq) {
     points: pts, profile: prof.filter((_, i) => i % step === 0), gpx: toGpx(pts), repLines,
     stats: { km: +(len / 1000).toFixed(1), dplus: Math.round(up), dplusTotal: Math.round(upT), dminus: Math.round(dn),
              road: len ? +(100 * road / len).toFixed(1) : 0, rep: len ? +(100 * rep / len).toFixed(1) : 0,
-             repKm: +(rep / 1000).toFixed(2), zmin: Math.round(Math.min(...zs)), zmax: Math.round(Math.max(...zs)) }
+             repKm: +(rep / 1000).toFixed(2), spread: Math.round(100 * sp.v), rmaxKm: +(sp.rmax / 1000).toFixed(1), zmin: Math.round(Math.min(...zs)), zmax: Math.round(Math.max(...zs)) }
   };
 }
 function resampleRef(pts, step) {
@@ -625,7 +669,7 @@ async function fetchElevations(samples, onProgress) {
 
 let stopRequested = false;
 
-async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, minLen, maxLen, setMsg, onSearch) {
+async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, minLen, maxLen, spread, setMsg, onSearch) {
   const T0 = performance.now();
   const el = () => Math.round((performance.now() - T0) / 1000) + ' s';
   const radius = Math.round(radiusKm * 1000), Lcap = Math.min(60000, maxLen);
@@ -638,11 +682,12 @@ async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, mi
   try { osm = await fetchOSM(lat, lon, radius); } finally { clearInterval(tick); }
   setMsg('1/3 Tri des chemins (' + el() + ')…');
   await new Promise(r => setTimeout(r));
-  const g = buildGraph(osm, lat, lon, radiusKm >= 8 ? 100 : 80, radius * 1.5, true); // impasses toujours retirées
+  const g = buildGraph(osm, lat, lon, radiusKm >= 12 ? 130 : radiusKm >= 8 ? 100 : 80, radius * 1.5, true); // impasses toujours retirées
   setMsg('2/3 ' + g.samples.size + ' altitudes à récupérer (' + el() + ')…');
   const ele = await fetchElevations(g.samples, (a, b) => setMsg('2/3 Altitudes : ' + a + ' / ' + b + ' (' + el() + ')'));
   attachElevations(g, ele);
-  const S = makeSearcher(g, targetUp, roadW, repFrac, Lcap, minLen);
+  g.R = radius;
+  const S = makeSearcher(g, targetUp, roadW, repFrac, Lcap, minLen, spread);
   stopRequested = false; onSearch(true);
   const t0 = performance.now(); let last = t0;
   while (!stopRequested && performance.now() - t0 < seconds * 1000) {
@@ -740,9 +785,21 @@ $('gpx').onchange = async () => {
     $('dp').value = Math.ceil(ref.up);
     $('kmax').value = Math.ceil(ref.dist * 1.03 / 100) / 10;
     $('kmin').value = Math.floor(ref.dist * 0.85 / 500) / 2;
+    updZone();
     $('msg').textContent = 'Ta sortie : ' + (ref.dist / 1000).toFixed(1) + ' km, D+ ' + Math.round(ref.up) + ' m (mesuré comme l\'outil). J\'ai réglé la distance entre ' + $('kmin').value + ' et ' + $('kmax').value + ' km (modifiable). Lance la recherche : elle cherchera plus de D+ dans cette plage.';
   } catch (e) { ref = null; $('msg').className = 'err'; $('msg').textContent = e.message; }
 };
+
+// La zone de recherche est un rayon égal à la moitié de la distance max : une boucle de L km
+// ne peut pas s'éloigner de plus de L/2 km du départ.
+function zoneKm() { return Math.max(1, (+$('kmax').value || 0) / 2); }
+function updZone() {
+  const r = zoneKm();
+  $('zonehint').textContent = 'Zone de recherche : rayon de ' + (Math.round(r * 10) / 10) + ' km autour du départ (distance max ÷ 2).' +
+    (r > 10 ? ' Zone très grande : le premier calcul sera long.' : '');
+}
+$('kmax').addEventListener('input', updZone);
+updZone();
 
 let res = null;
 
@@ -767,7 +824,7 @@ $('go').onclick = async () => {
   $('go').disabled = true; $('msg').className = ''; $('distbox').hidden = true;
   try { if (navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); } catch (e) {}
   try {
-    res = await compute(ll.lat, ll.lng, +$('dp').value, +$('road').value, +$('sec').value, +$('zone').value, +$('rep').value, kmin * 1000, kmax * 1000,
+    res = await compute(ll.lat, ll.lng, +$('dp').value, +$('road').value, +$('sec').value, zoneKm(), +$('rep').value, kmin * 1000, kmax * 1000, +$('spread').value,
       m => { $('msg').className = ''; $('msg').textContent = m; }, on => { $('stop').hidden = !on; });
     res.fit = true;
     const n = res.list.length;
@@ -781,7 +838,7 @@ $('go').onclick = async () => {
       $('msg').textContent = 'Dénivelé visé non atteint dans cette zone : voici la boucle avec le plus de D+ trouvée (' + j.stats.dplus + ' m). Essaie une zone plus large.';
     } else {
       $('msg').textContent = (ref ? 'Pour ' + j.stats.km + ' km : D+ ' + j.stats.dplus + ' m contre ' + Math.round(ref.up) + ' m sur ta sortie, routes comprises (' + (j.stats.dplus >= ref.up ? '+' : '') + Math.round(j.stats.dplus - ref.up) + ' m). ' : '') + (n > 1 ? n + ' variantes de ' + (res.list[0].len / 1000).toFixed(1) + ' à ' + (res.list[n - 1].len / 1000).toFixed(1) + ' km : déplace le curseur pour ajuster la distance. ' : '') +
-        'Altitude de ' + j.stats.zmin + ' à ' + j.stats.zmax + ' m.' + (j.stats.dplusTotal > j.stats.dplus ? ' D+ total avec les routes : ' + j.stats.dplusTotal + ' m.' : '') + (res.startMoved > 60 ? ' Départ déplacé de ' + res.startMoved + ' m, sur le chemin le plus proche d\'une boucle.' : '') + (j.stats.repKm > 0 ? ' Parties repassées en jaune : ' + j.stats.repKm + ' km.' : '');
+        'S\'éloigne jusqu\'à ' + j.stats.rmaxKm + ' km du départ. Altitude de ' + j.stats.zmin + ' à ' + j.stats.zmax + ' m.' + (j.stats.dplusTotal > j.stats.dplus ? ' D+ total avec les routes : ' + j.stats.dplusTotal + ' m.' : '') + (res.startMoved > 60 ? ' Départ déplacé de ' + res.startMoved + ' m, sur le chemin le plus proche d\'une boucle.' : '') + (j.stats.repKm > 0 ? ' Parties repassées en jaune : ' + j.stats.repKm + ' km.' : '');
     }
   } catch (e) { $('msg').className = 'err'; $('msg').textContent = e.message; $('stop').hidden = true; }
   if (lock) { try { lock.release(); } catch (e) {} }
