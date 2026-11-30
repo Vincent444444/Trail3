@@ -6,7 +6,8 @@
 <meta name="theme-color" content="#c2410c">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Trail D+</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
 <style>
 :root{--bg:#f6f7f4;--fg:#1d2420;--mut:#5d6a62;--line:#d9ded8;--acc:#c2410c;--card:#fff}
 @media(prefers-color-scheme:dark){:root{--bg:#161b18;--fg:#e8ece9;--mut:#9aa8a0;--line:#2b342f;--acc:#fb923c;--card:#1e2521}}
@@ -80,7 +81,9 @@ canvas{width:100%;height:110px;background:var(--card);border:1px solid var(--lin
   <button id="dl" hidden>Enregistrer / partager le GPX</button>
 </div>
 
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>window.L||document.write('<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"><\/script>')</script>
+<script>window.L||document.write('<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"><\/script>')</script>
 <script>
 // CORE-START
 const ROAD = new Set(['residential','unclassified','tertiary','secondary','service','living_street','tertiary_link','secondary_link']);
@@ -639,10 +642,21 @@ async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, ma
 
 // ------------------------------------------------------------- interface
 const $ = id => document.getElementById(id);
+if (!window.L) {
+  $('map').innerHTML = '<p style="padding:16px">La carte ne s\'est pas chargée (réseau ou bloqueur de publicités). Recharge la page ou change de réseau (Wi-Fi / 4G).</p>';
+  throw new Error('Leaflet indisponible');
+}
 const map = L.map('map', { zoomControl: false }).setView([46.6, 2.5], 6);
 L.control.zoom({ position: 'topright' }).addTo(map);
-L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', { maxZoom: 17,
+const topoLayer = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', { maxZoom: 17,
   attribution: '© OpenStreetMap, SRTM | © OpenTopoMap' }).addTo(map);
+// Fond de secours : si les tuiles topographiques ne s'affichent pas, on passe sur la carte standard.
+let tileErrs = 0, usingFallback = false;
+topoLayer.on('tileerror', () => {
+  if (usingFallback || ++tileErrs < 4) return;
+  usingFallback = true; map.removeLayer(topoLayer);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+});
 let marker = null, line = null, repLayer = null, last = null, ref = null, refLine = null;
 
 function setStart(ll) {
