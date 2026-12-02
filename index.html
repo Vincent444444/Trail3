@@ -299,7 +299,7 @@ function pathAvoid(g, src, dst, blocked, used, rw) {
   return null;
 }
 
-function pathPref(g, src, dst, cnt, ban, rw) {
+function pathPref(g, src, dst, cnt, ban, rw, cells) {
   // Plus court chemin retour ; un tronçon déjà parcouru coûte le double (on préfère l'inédit).
   const dist = new Map([[src, 0]]), prev = new Map(), pq = new Heap(); pq.push(0, src);
   while (pq.size) {
@@ -312,7 +312,9 @@ function pathPref(g, src, dst, cnt, ban, rw) {
     if (d > dist.get(u)) continue;
     for (const [ei, v, fw] of g.adj.get(u) || []) {
       if (ei === ban && u === src) continue; // pas de demi-tour
-      const nd = d + g.edges[ei].len * (cnt.get(ei) ? 2 : 1) + (rw || 0) * g.edges[ei].road;
+      let m = cnt.get(ei) ? 3 : 1; // un tronçon déjà parcouru coûte le triple
+      if (m === 1 && cells) { let nw = 0; const cs = g.edges[ei].cells; for (const k of cs) if (!cells.has(k)) nw++; if (nw > cs.length / 2) m = 0.8; } // en retour, on passe volontiers par un secteur inexploité
+      const nd = d + g.edges[ei].len * m + (rw || 0) * g.edges[ei].road;
       if (nd < (dist.has(v) ? dist.get(v) : Infinity)) { dist.set(v, nd); prev.set(v, [u, ei, fw]); pq.push(nd, v); }
     }
   }
@@ -384,7 +386,7 @@ function spreadOf(g, seq, len) {
   return { v: 0.3 * eff + 0.3 * ext + 0.4 * ang, eff, ext, ang, nsec, rmax: rm, n: cs.size };
 }
 
-const REP_W = 0.6; // coût d'un mètre repassé dans le choix des tronçons
+const REP_W = 1.0; // coût d'un mètre repassé dans le choix des tronçons
 
 // Cherche des boucles qui atteignent le D+ visé et garde, pour chaque longueur (par tranche
 // de 250 m), la meilleure. Le curseur de distance de l'interface parcourt ces variantes.
@@ -398,7 +400,7 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet, roadMa
   const temps = [0.4, 0.8, 1.2, 2, 3.5];
   const S = { pool: new Map(), bestUpSeq: null, bestUpVal: -1, it: 0, found: 0 };
 
-  function tryFinish(cur, visited, cnt, dist, rep, lastEi) {
+  function tryFinish(cur, visited, cnt, dist, rep, lastEi, cells) {
     if (strict) {
       const blocked = new Set(visited); blocked.delete(start); blocked.delete(cur);
       const r = pathAvoid(g, cur, start, blocked, new Set(cnt.keys()), RW);
@@ -406,7 +408,7 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet, roadMa
       let rl = 0; for (const [ei] of r[1]) rl += E[ei].len;
       return dist + rl <= Lcap ? r[1] : null;
     }
-    const ret = pathPref(g, cur, start, cnt, lastEi, RW);
+    const ret = pathPref(g, cur, start, cnt, lastEi, RW, cells);
     if (!ret) return null;
     let len = 0, rp = rep; const c2 = new Map(cnt);
     for (const [ei] of ret) { const L = E[ei].len, c = c2.get(ei) || 0; len += L; if (c > 0) rp += L; c2.set(ei, c + 1); }
@@ -421,7 +423,7 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet, roadMa
     const visited = new Set([start]), cnt = new Map(), seq = [], cellSet = new Set([SP.startCell]);
     let secMask = 0; const th = rnd() * 2 * Math.PI, hx = Math.cos(th), hy = Math.sin(th); // cap visé par cette boucle : chaque essai explore une direction différente
     const attempt = () => {
-      const ret = tryFinish(cur, visited, cnt, dist, rep, lastEi);
+      const ret = tryFinish(cur, visited, cnt, dist, rep, lastEi, cellSet);
       if (!ret) return false;
       const full = cancelSpurs(seq.concat(ret));
       if (full.length < 2) return false;
