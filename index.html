@@ -68,7 +68,13 @@ canvas{width:100%;height:110px;background:var(--card);border:1px solid var(--lin
       <option value="0">Peu importe</option>
     </select>
   </label>
-  <label>Évitement des routes <span id="rv">fort</span><input id="road" type="range" min="0" max="1" step="0.05" value="0.3"></label>
+  <label>Part de route tolérée
+    <select id="roadmax">
+      <option value="0.5">50 % maximum</option>
+      <option value="0.35" selected>35 % maximum</option>
+      <option value="0.15">15 % maximum</option>
+    </select>
+  </label>
   <div class="row">
     <button id="loc">Ma position</button>
     <button id="go" class="main" disabled>Trouver la boucle</button>
@@ -281,7 +287,7 @@ function dijkstraAll(g, src) {
   return dist;
 }
 
-function pathAvoid(g, src, dst, blocked, used) {
+function pathAvoid(g, src, dst, blocked, used, rw) {
   const dist = new Map([[src, 0]]), prev = new Map(), pq = new Heap(); pq.push(0, src);
   while (pq.size) {
     const [d, u0] = pq.pop(); let u = u0;
@@ -293,14 +299,14 @@ function pathAvoid(g, src, dst, blocked, used) {
     if (d > dist.get(u)) continue;
     for (const [ei, v, fw] of g.adj.get(u) || []) {
       if (used.has(ei) || (blocked.has(v) && v !== dst)) continue;
-      const nd = d + g.edges[ei].len;
+      const nd = d + g.edges[ei].len + (rw || 0) * g.edges[ei].road;
       if (nd < (dist.has(v) ? dist.get(v) : Infinity)) { dist.set(v, nd); prev.set(v, [u, ei, fw]); pq.push(nd, v); }
     }
   }
   return null;
 }
 
-function pathPref(g, src, dst, cnt, ban) {
+function pathPref(g, src, dst, cnt, ban, rw) {
   // Plus court chemin retour ; un tronçon déjà parcouru coûte le double (on préfère l'inédit).
   const dist = new Map([[src, 0]]), prev = new Map(), pq = new Heap(); pq.push(0, src);
   while (pq.size) {
@@ -313,7 +319,7 @@ function pathPref(g, src, dst, cnt, ban) {
     if (d > dist.get(u)) continue;
     for (const [ei, v, fw] of g.adj.get(u) || []) {
       if (ei === ban && u === src) continue; // pas de demi-tour
-      const nd = d + g.edges[ei].len * (cnt.get(ei) ? 2 : 1);
+      const nd = d + g.edges[ei].len * (cnt.get(ei) ? 2 : 1) + (rw || 0) * g.edges[ei].road;
       if (nd < (dist.has(v) ? dist.get(v) : Infinity)) { dist.set(v, nd); prev.set(v, [u, ei, fw]); pq.push(nd, v); }
     }
   }
@@ -384,8 +390,9 @@ const REP_W = 0.6; // coût d'un mètre repassé dans le choix des tronçons
 
 // Cherche des boucles qui atteignent le D+ visé et garde, pour chaque longueur (par tranche
 // de 250 m), la meilleure. Le curseur de distance de l'interface parcourt ces variantes.
-function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet) {
-  Lmin = Lmin || 0; spreadSet = spreadSet || 0;
+function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet, roadMax) {
+  Lmin = Lmin || 0; spreadSet = spreadSet || 0; roadMax = roadMax || 1;
+  const RW = 1.5; // en retour, un mètre de route compte comme 2,5 mètres de chemin
   const SP = prepSpread(g), rOf = SP.rOf;
   const adj = g.adj, E = g.edges, start = g.start, strict = !(repFrac > 0);
   if (!adj.has(start)) throw new Error("Le point de départ n'est relié à aucun chemin.");
@@ -396,10 +403,12 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet) {
   function tryFinish(cur, visited, cnt, dist, rep, lastEi) {
     if (strict) {
       const blocked = new Set(visited); blocked.delete(start); blocked.delete(cur);
-      const r = pathAvoid(g, cur, start, blocked, new Set(cnt.keys()));
-      return r && dist + r[0] <= Lcap ? r[1] : null;
+      const r = pathAvoid(g, cur, start, blocked, new Set(cnt.keys()), RW);
+      if (!r) return null;
+      let rl = 0; for (const [ei] of r[1]) rl += E[ei].len;
+      return dist + rl <= Lcap ? r[1] : null;
     }
-    const ret = pathPref(g, cur, start, cnt, lastEi);
+    const ret = pathPref(g, cur, start, cnt, lastEi, RW);
     if (!ret) return null;
     let len = 0, rp = rep; const c2 = new Map(cnt);
     for (const [ei] of ret) { const L = E[ei].len, c = c2.get(ei) || 0; len += L; if (c > 0) rp += L; c2.set(ei, c + 1); }
@@ -410,7 +419,7 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet) {
     S.it++;
     const temp = temps[Math.floor(rnd() * temps.length)];
     const sw = spreadSet * [1, 0.6, 0.3][Math.floor(rnd() * 3)]; // intensité variable d'une boucle à l'autre : garde de la variété
-    let cur = start, dist = 0, rep = 0, upEst = 0, ok = 0, n = 0, lastEi = -1;
+    let cur = start, dist = 0, rep = 0, upEst = 0, ok = 0, n = 0, lastEi = -1, roadM = 0;
     const visited = new Set([start]), cnt = new Map(), seq = [], cellSet = new Set([SP.startCell]);
     const attempt = () => {
       const ret = tryFinish(cur, visited, cnt, dist, rep, lastEi);
@@ -419,6 +428,7 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet) {
       if (full.length < 2) return false;
       const [up, dn, len, road, rp] = evalSeq(g, full);
       if (len < Lmin) return false; // sous la distance minimale : on continue d'avancer
+      if (road > roadMax * len + 1) return false; // trop de route
       if (up > S.bestUpVal) { S.bestUpVal = up; S.bestUpSeq = full; }
       if (up < targetUp) return false;
       S.found++;
@@ -433,6 +443,7 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet) {
         const e = E[ei], L = e.len, b = back.get(v), c = cnt.get(ei) || 0;
         if (b === undefined || dist + L + b >= Lcap) continue;
         if (ei === lastEi) continue; // jamais de demi-tour sur le tronçon qu'on vient de parcourir
+        if (e.road > 0 && roadM + e.road > roadMax * (dist + L) + 300) continue; // plafond de route
         let s;
         if (c === 0) {
           if (strict && (v === start || visited.has(v))) continue;
@@ -456,7 +467,7 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet) {
       let r = rnd() * tot, k = 0;
       for (; k < ws.length - 1; k++) { r -= ws[k]; if (r <= 0) break; }
       const [, ei, v, fw, L, c] = cands[k];
-      seq.push([ei, fw]); cnt.set(ei, c + 1); visited.add(v); dist += L; cur = v; n++; lastEi = ei;
+      seq.push([ei, fw]); cnt.set(ei, c + 1); visited.add(v); dist += L; cur = v; n++; lastEi = ei; roadM += E[ei].road;
       for (const k of E[ei].cells) cellSet.add(k);
       if (c > 0) rep += L; else upEst += fw ? E[ei].upf : E[ei].upb;
       if (upEst >= 0.6 * targetUp && (ok === 0 || n % 2 === 0) && attempt()) ok++;
@@ -669,7 +680,7 @@ async function fetchElevations(samples, onProgress) {
 
 let stopRequested = false;
 
-async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, minLen, maxLen, spread, setMsg, onSearch) {
+async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, minLen, maxLen, spread, roadMax, setMsg, onSearch) {
   const T0 = performance.now();
   const el = () => Math.round((performance.now() - T0) / 1000) + ' s';
   const radius = Math.round(radiusKm * 1000), Lcap = Math.min(60000, maxLen);
@@ -687,7 +698,7 @@ async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, mi
   const ele = await fetchElevations(g.samples, (a, b) => setMsg('2/3 Altitudes : ' + a + ' / ' + b + ' (' + el() + ')'));
   attachElevations(g, ele);
   g.R = radius;
-  const S = makeSearcher(g, targetUp, roadW, repFrac, Lcap, minLen, spread);
+  const S = makeSearcher(g, targetUp, roadW, repFrac, Lcap, minLen, spread, roadMax);
   stopRequested = false; onSearch(true);
   const t0 = performance.now(); let last = t0;
   while (!stopRequested && performance.now() - t0 < seconds * 1000) {
@@ -703,7 +714,7 @@ async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, mi
   onSearch(false);
   const list = S.list();
   if (!list.length) {
-    if (!S.bestUpSeq) throw new Error('Aucune boucle trouvée entre ' + (minLen / 1000) + ' et ' + (maxLen / 1000) + ' km. Élargis la plage de distance, agrandis la zone, change le départ ou allonge le temps de calcul.');
+    if (!S.bestUpSeq) throw new Error('Aucune boucle trouvée entre ' + (minLen / 1000) + ' et ' + (maxLen / 1000) + ' km. Élargis la plage de distance, augmente la part de route tolérée, change le départ ou allonge le temps de calcul.');
     return { reached: false, startMoved: Math.round(g.startDist), list: [{}], render: () => summarize(g, S.bestUpSeq) };
   }
   return { reached: true, startMoved: Math.round(g.startDist), list, render: i => summarize(g, list[i].seq) };
@@ -740,7 +751,6 @@ $('loc').onclick = () => {
     const ll = L.latLng(p.coords.latitude, p.coords.longitude); setStart(ll); map.setView(ll, 13);
   }, () => { $('msg').className = 'err'; $('msg').textContent = "Position refusée : autorise-la dans les réglages du navigateur."; });
 };
-$('road').oninput = () => { const v = +$('road').value; $('rv').textContent = v < 0.1 ? 'faible' : v < 0.5 ? 'fort' : 'très fort'; };
 
 function drawProfile(pr) {
   const c = $('prof'); c.hidden = false;
@@ -824,7 +834,7 @@ $('go').onclick = async () => {
   $('go').disabled = true; $('msg').className = ''; $('distbox').hidden = true;
   try { if (navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); } catch (e) {}
   try {
-    res = await compute(ll.lat, ll.lng, +$('dp').value, +$('road').value, +$('sec').value, zoneKm(), +$('rep').value, kmin * 1000, kmax * 1000, +$('spread').value,
+    res = await compute(ll.lat, ll.lng, +$('dp').value, 0.3, +$('sec').value, zoneKm(), +$('rep').value, kmin * 1000, kmax * 1000, +$('spread').value, +$('roadmax').value,
       m => { $('msg').className = ''; $('msg').textContent = m; }, on => { $('stop').hidden = !on; });
     res.fit = true;
     const n = res.list.length;
