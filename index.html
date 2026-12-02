@@ -68,13 +68,6 @@ canvas{width:100%;height:110px;background:var(--card);border:1px solid var(--lin
       <option value="0">Peu importe</option>
     </select>
   </label>
-  <label>Part de route tolérée
-    <select id="roadmax">
-      <option value="0.5">50 % maximum</option>
-      <option value="0.35" selected>35 % maximum</option>
-      <option value="0.15">15 % maximum</option>
-    </select>
-  </label>
   <div class="row">
     <button id="loc">Ma position</button>
     <button id="go" class="main" disabled>Trouver la boucle</button>
@@ -368,22 +361,27 @@ function prepSpread(g) {
     const c = g.coord.get(n);
     return (Math.floor((c[1] - c0[1]) * kx / CELL) + 512) * 1024 + Math.floor((c[0] - c0[0]) * 111320 / CELL) + 512;
   };
+  const xyOf = n => { const c = g.coord.get(n); return [(c[1] - c0[1]) * kx, (c[0] - c0[0]) * 111320]; };
+  const NS = 8; // secteurs de 45° autour du départ
+  const secOf = n => { const [x, y] = xyOf(n); return Math.floor((Math.atan2(y, x) + Math.PI) / (2 * Math.PI) * NS) % NS; };
   for (const e of g.edges) {
-    const cs = new Set(); let rm = 0;
-    for (const n of e.nodes) { cs.add(cellOf(n)); const r = rOf(n); if (r > rm) rm = r; }
-    e.cells = [...cs]; e.rmax = rm;
+    const cs = new Set(); let rm = 0, mask = 0;
+    for (const n of e.nodes) { cs.add(cellOf(n)); const r = rOf(n); if (r > rm) rm = r; if (r > 400) mask |= 1 << secOf(n); }
+    e.cells = [...cs]; e.rmax = rm; e.sec = mask;
   }
-  g._sp = { rOf, startCell: cellOf(g.start) };
+  g._sp = { rOf, xyOf, startCell: cellOf(g.start) };
   return g._sp;
 }
 
 function spreadOf(g, seq, len) {
   prepSpread(g);
-  const cs = new Set(); let rm = 0;
-  for (const [ei] of seq) { const e = g.edges[ei]; for (const k of e.cells) cs.add(k); if (e.rmax > rm) rm = e.rmax; }
+  const cs = new Set(); let rm = 0, mask = 0;
+  for (const [ei] of seq) { const e = g.edges[ei]; for (const k of e.cells) cs.add(k); if (e.rmax > rm) rm = e.rmax; mask |= e.sec; }
+  let nsec = 0; for (let m = mask; m; m &= m - 1) nsec++;
+  const ang = Math.min(1, nsec / 5);
   const eff = Math.min(1, cs.size * CELL / Math.max(len, 1));
   const ext = Math.min(1, rm / Math.max(1, Math.min(g.R || Infinity, len / 2)));
-  return { v: 0.5 * eff + 0.5 * ext, eff, ext, rmax: rm, n: cs.size };
+  return { v: 0.3 * eff + 0.3 * ext + 0.4 * ang, eff, ext, ang, nsec, rmax: rm, n: cs.size };
 }
 
 const REP_W = 0.6; // coût d'un mètre repassé dans le choix des tronçons
@@ -393,7 +391,7 @@ const REP_W = 0.6; // coût d'un mètre repassé dans le choix des tronçons
 function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet, roadMax) {
   Lmin = Lmin || 0; spreadSet = spreadSet || 0; roadMax = roadMax || 1;
   const RW = 1.5; // en retour, un mètre de route compte comme 2,5 mètres de chemin
-  const SP = prepSpread(g), rOf = SP.rOf;
+  const SP = prepSpread(g), rOf = SP.rOf, xyOf = SP.xyOf;
   const adj = g.adj, E = g.edges, start = g.start, strict = !(repFrac > 0);
   if (!adj.has(start)) throw new Error("Le point de départ n'est relié à aucun chemin.");
   const back = dijkstraAll(g, start), rnd = mulberry32(7);
@@ -421,6 +419,7 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet, roadMa
     const sw = spreadSet * [1, 0.6, 0.3][Math.floor(rnd() * 3)]; // intensité variable d'une boucle à l'autre : garde de la variété
     let cur = start, dist = 0, rep = 0, upEst = 0, ok = 0, n = 0, lastEi = -1, roadM = 0;
     const visited = new Set([start]), cnt = new Map(), seq = [], cellSet = new Set([SP.startCell]);
+    let secMask = 0; const th = rnd() * 2 * Math.PI, hx = Math.cos(th), hy = Math.sin(th); // cap visé par cette boucle : chaque essai explore une direction différente
     const attempt = () => {
       const ret = tryFinish(cur, visited, cnt, dist, rep, lastEi);
       if (!ret) return false;
@@ -451,8 +450,12 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet, roadMa
           s = (up + 0.4 * dn - roadW * e.road) / Math.max(L, 40) * 100;
           if (sw > 0) {
             let nw = 0; for (const k of e.cells) if (!cellSet.has(k)) nw++;
-            s += sw * 8 * (2 * nw / e.cells.length - 1);                       // préfère les secteurs pas encore visités
-            if (dist < 0.4 * Lcap) s += sw * 5 * (rOf(v) - rOf(cur)) / Math.max(L, 40); // au début, s'éloigne du départ
+            s += sw * 10 * (2 * nw / e.cells.length - 1);                       // préfère les secteurs pas encore visités
+            if (dist < 0.2 * Lcap) {
+              const a = xyOf(cur), b = xyOf(v);
+              s += sw * 3 * ((b[0] - a[0]) * hx + (b[1] - a[1]) * hy) / Math.max(L, 40); // au début, file vers le cap tiré au sort
+            }
+            if (e.sec & ~secMask) s += sw * 10; // entre dans un secteur du compas pas encore visité
           }
         } else {
           if (strict || rep + L > repFrac * (dist + L) + 150) continue;
@@ -469,6 +472,7 @@ function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet, roadMa
       const [, ei, v, fw, L, c] = cands[k];
       seq.push([ei, fw]); cnt.set(ei, c + 1); visited.add(v); dist += L; cur = v; n++; lastEi = ei; roadM += E[ei].road;
       for (const k of E[ei].cells) cellSet.add(k);
+      secMask |= E[ei].sec;
       if (c > 0) rep += L; else upEst += fw ? E[ei].upf : E[ei].upb;
       if (upEst >= 0.6 * targetUp && (ok === 0 || n % 2 === 0) && attempt()) ok++;
     }
@@ -834,7 +838,7 @@ $('go').onclick = async () => {
   $('go').disabled = true; $('msg').className = ''; $('distbox').hidden = true;
   try { if (navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); } catch (e) {}
   try {
-    res = await compute(ll.lat, ll.lng, +$('dp').value, 0.3, +$('sec').value, zoneKm(), +$('rep').value, kmin * 1000, kmax * 1000, +$('spread').value, +$('roadmax').value,
+    res = await compute(ll.lat, ll.lng, +$('dp').value, 0.3, +$('sec').value, zoneKm(), +$('rep').value, kmin * 1000, kmax * 1000, +$('spread').value, 0.5,
       m => { $('msg').className = ''; $('msg').textContent = m; }, on => { $('stop').hidden = !on; });
     res.fit = true;
     const n = res.list.length;
