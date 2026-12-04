@@ -1,0 +1,935 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#c2410c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Trail D+">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<title>Trail D+</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
+<style>
+:root{--bg:#f6f7f4;--fg:#1d2420;--mut:#5d6a62;--line:#d9ded8;--acc:#c2410c;--card:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#161b18;--fg:#e8ece9;--mut:#9aa8a0;--line:#2b342f;--acc:#fb923c;--card:#1e2521}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg);display:flex;flex-direction:column}
+#map{flex:1 1 auto;min-height:38vh;margin-top:env(safe-area-inset-top)}
+#panel{flex:0 0 auto;max-height:58dvh;overflow:auto;padding:14px 16px calc(14px + env(safe-area-inset-bottom));border-top:1px solid var(--line);display:flex;flex-direction:column;gap:12px}
+h1{font-size:18px;margin:0}
+.row{display:flex;gap:10px;align-items:flex-end}
+.row>*{flex:1;min-width:0}
+.hint{margin:0;color:var(--mut);font-size:13px}
+label{display:flex;flex-direction:column;gap:4px;font-weight:600;font-size:13px}
+label span{font-weight:400;color:var(--mut)}
+input[type=file]{font:inherit;font-size:13px;color:var(--mut)}
+select{padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg);font:inherit;width:100%}
+input[type=number]{padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg);font:inherit;width:100%}
+input[type=range]{width:100%;accent-color:var(--acc)}
+button{padding:12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);font:inherit;cursor:pointer}
+button.main{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+button:disabled{opacity:.5}
+#stats{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+#stats div{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px;text-align:center}
+#stats b{display:block;font-size:18px;font-variant-numeric:tabular-nums}
+#stats small{color:var(--mut);font-size:11px}
+canvas{width:100%;height:110px;background:var(--card);border:1px solid var(--line);border-radius:8px}
+#msg{color:var(--mut);min-height:1.4em;font-size:13px}
+#msg.err{color:#dc2626}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+  <h1>Trail D+</h1>
+  <div id="coords" class="hint">Touche la carte pour placer le départ.</div>
+  <label>Ta sortie actuelle (GPX, facultatif)<input id="gpx" type="file" accept=".gpx,application/gpx+xml,.xml"></label>
+  <div class="row">
+    <label>Dénivelé positif visé (m)<input id="dp" type="number" inputmode="numeric" value="500" min="50" max="5000" step="50"></label>
+    <label>Calcul (s)<input id="sec" type="number" inputmode="numeric" value="20" min="5" max="300" step="5"></label>
+  </div>
+  <div class="row">
+    <label>Distance min (km)<input id="kmin" type="number" inputmode="decimal" value="10" min="1" max="60" step="0.5"></label>
+    <label>Distance max (km)<input id="kmax" type="number" inputmode="decimal" value="20" min="1" max="60" step="0.5"></label>
+  </div>
+  <div id="zonehint" class="hint"></div>
+  <label>Repasser par le même chemin
+    <select id="rep">
+      <option value="0" selected>0 % sans croiser (boucle franche)</option>
+      <option value="0x">0 % avec croisement si pas d'autre solution</option>
+      <option value="0.15">15 % maximum</option>
+      <option value="0.3">30 % maximum</option>
+    </select>
+  </label>
+  <label>Occuper la zone de recherche
+    <select id="spread">
+      <option value="1" selected>Au maximum (évite de tourner en rond)</option>
+      <option value="0.5">Moyennement</option>
+      <option value="0">Peu importe</option>
+    </select>
+  </label>
+  <div class="row">
+    <button id="loc">Ma position</button>
+    <button id="go" class="main" disabled>Trouver la boucle</button>
+  </div>
+  <div id="msg"></div>
+  <label id="distbox" hidden>Distance de la boucle <span id="dv"></span><input id="dist" type="range" min="0" max="0" step="1" value="0"></label>
+  <button id="stop" hidden>Arrêter et garder la meilleure boucle</button>
+  <div id="stats" hidden>
+    <div><b id="s-km"></b><small>km</small></div>
+    <div><b id="s-dp"></b><small>D+ chemins</small></div>
+    <div><b id="s-dm"></b><small>D- (m)</small></div>
+    <div><b id="s-rd"></b><small>% route</small></div>
+    <div><b id="s-rp"></b><small>% repassé</small></div>
+  </div>
+  <canvas id="prof" hidden></canvas>
+  <button id="dl" hidden>Enregistrer / partager le GPX</button>
+</div>
+
+<script>if ('serviceWorker' in navigator) window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
+</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>window.L||document.write('<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"><\/script>')</script>
+<script>window.L||document.write('<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"><\/script>')</script>
+<script>
+// CORE-START
+const ROAD = new Set(['residential','unclassified','tertiary','secondary','service','living_street','tertiary_link','secondary_link']);
+
+function hav(a, b, c, d) {
+  const p = Math.PI / 180;
+  const x = Math.sin((c - a) * p / 2) ** 2 + Math.cos(a * p) * Math.cos(c * p) * Math.sin((d - b) * p / 2) ** 2;
+  return 12742000 * Math.asin(Math.sqrt(x));
+}
+
+function dplus(es, thr) {
+  if (!es.length) return [0, 0];
+  let up = 0, dn = 0, ref = es[0];
+  for (let i = 1; i < es.length; i++) {
+    const e = es[i];
+    if (e - ref >= thr) { up += e - ref; ref = e; }
+    else if (ref - e >= thr) { dn += ref - e; ref = e; }
+  }
+  return [up, dn];
+}
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+class Heap {
+  constructor() { this.h = []; }
+  get size() { return this.h.length; }
+  push(k, v) {
+    const h = this.h; h.push([k, v]);
+    let i = h.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (h[p][0] <= h[i][0]) break;
+      [h[p], h[i]] = [h[i], h[p]]; i = p;
+    }
+  }
+  pop() {
+    const h = this.h, top = h[0], last = h.pop();
+    if (h.length) {
+      h[0] = last; let i = 0;
+      for (;;) {
+        const l = 2 * i + 1, r = l + 1; let m = i;
+        if (l < h.length && h[l][0] < h[m][0]) m = l;
+        if (r < h.length && h[r][0] < h[m][0]) m = r;
+        if (m === i) break;
+        [h[m], h[i]] = [h[i], h[m]]; i = m;
+      }
+    }
+    return top;
+  }
+}
+
+// Retire du réseau tout ce qui ne peut pas appartenir à une boucle :
+// 1) les points trop loin du départ (en distance par le réseau),
+// 2) en mode « jamais repasser » : les impasses (elles obligeraient à repasser au même endroit).
+function pruneRaw(raw, coord, start, reach, strict) {
+  const dist = new Map([[start, 0]]), pq = new Heap(); pq.push(0, start);
+  while (pq.size) {
+    const [d, u] = pq.pop();
+    if (d > dist.get(u)) continue;
+    const cu = coord.get(u);
+    for (const v of raw.get(u).keys()) {
+      const cv = coord.get(v), nd = d + hav(cu[0], cu[1], cv[0], cv[1]);
+      if (nd <= reach && nd < (dist.has(v) ? dist.get(v) : Infinity)) { dist.set(v, nd); pq.push(nd, v); }
+    }
+  }
+  for (const n of [...raw.keys()]) {
+    if (!dist.has(n)) {
+      for (const m of raw.get(n).keys()) if (raw.has(m)) raw.get(m).delete(n);
+      raw.delete(n);
+    }
+  }
+  if (!strict) return;
+  const stack = [...raw.keys()].filter(n => raw.get(n).size < 2);
+  while (stack.length) {
+    const n = stack.pop();
+    if (!raw.has(n)) continue;
+    for (const m of raw.get(n).keys()) {
+      const nb = raw.get(m);
+      if (nb) { nb.delete(n); if (nb.size < 2) stack.push(m); }
+    }
+    raw.delete(n);
+  }
+}
+
+function buildGraph(osm, lat, lon, spacing, reach, strict) {
+  const coord = new Map(), raw = new Map();
+  const link = (a, b, road) => { if (!raw.has(a)) raw.set(a, new Map()); raw.get(a).set(b, road); };
+  for (const w of osm.elements || []) {
+    if (w.type !== 'way' || !w.geometry || !w.nodes || w.nodes.length !== w.geometry.length) continue;
+    const tg = w.tags || {};
+    if (tg.access === 'private' || tg.access === 'no' || tg.foot === 'no' || tg.area === 'yes' ||
+        tg.footway === 'sidewalk' || tg.footway === 'crossing' ||
+        tg.service === 'driveway' || tg.service === 'parking_aisle' || tg.service === 'emergency_access') continue;
+    const road = ROAD.has(tg.highway);
+    w.nodes.forEach((id, i) => { const g = w.geometry[i]; if (g) coord.set(id, [g.lat, g.lon]); });
+    for (let i = 1; i < w.nodes.length; i++) {
+      const a = w.nodes[i - 1], b = w.nodes[i];
+      if (a === b || !coord.has(a) || !coord.has(b)) continue;
+      link(a, b, road); link(b, a, road);
+    }
+  }
+  if (!raw.size) throw new Error('Aucun chemin trouvé autour de ce point.');
+  const nearest = () => {
+    let s = null, b = Infinity;
+    for (const n of raw.keys()) {
+      const c = coord.get(n), d = hav(lat, lon, c[0], c[1]);
+      if (d < b) { b = d; s = n; }
+    }
+    return [s, b];
+  };
+  let [start, bd] = nearest();
+  if (bd > 400) throw new Error('Aucun chemin à moins de 400 m du point choisi.');
+  if (reach) {
+    pruneRaw(raw, coord, start, reach, strict);
+    if (!raw.size) throw new Error('Aucune boucle possible autour de ce point (que des impasses).');
+    [start, bd] = nearest();
+    if (bd > 400) throw new Error('Pas de boucle possible à moins de 400 m du point choisi. Déplace le départ.');
+  }
+
+  const J = new Set([start]);
+  for (const [n, nb] of raw) {
+    if (nb.size !== 2) J.add(n);
+    else { const v = [...nb.values()]; if (v[0] !== v[1]) J.add(n); }
+  }
+  const chains = [], seen = new Set();
+  for (const j of J) {
+    for (const [n1, road] of raw.get(j)) {
+      if (seen.has(j + '_' + n1)) continue;
+      const chain = [j, n1]; let prev = j, cur = n1;
+      while (!J.has(cur)) {
+        let nxt = null;
+        for (const x of raw.get(cur).keys()) if (x !== prev) { nxt = x; break; }
+        if (nxt === null) break;
+        prev = cur; cur = nxt; chain.push(cur);
+      }
+      seen.add(j + '_' + n1); seen.add(cur + '_' + prev);
+      if (cur === j) continue;
+      chains.push([chain, road]);
+    }
+  }
+  const edges = [], samples = new Map();
+  for (const [chain, road] of chains) {
+    const cum = [0];
+    for (let i = 1; i < chain.length; i++) {
+      const a = coord.get(chain[i - 1]), b = coord.get(chain[i]);
+      cum.push(cum[i - 1] + hav(a[0], a[1], b[0], b[1]));
+    }
+    const samp = [0]; let last = 0;
+    for (let i = 1; i < chain.length - 1; i++) if (cum[i] - last >= spacing) { samp.push(i); last = cum[i]; }
+    samp.push(chain.length - 1);
+    for (const i of samp) samples.set(chain[i], coord.get(chain[i]));
+    const len = cum[cum.length - 1];
+    edges.push({ u: chain[0], v: chain[chain.length - 1], nodes: chain, cum, len, road: road ? len : 0, samp });
+  }
+  return { coord, edges, samples, start, startDist: bd };
+}
+
+function attachElevations(g, ele) {
+  const adj = new Map(); let zlo = Infinity, zhi = -Infinity;
+  const add = (n, x) => { if (!adj.has(n)) adj.set(n, []); adj.get(n).push(x); };
+  g.edges.forEach((e, i) => {
+    const es = e.samp.map(k => ele.get(e.nodes[k]));
+    e.prof = e.samp.map((k, j) => [e.cum[k], es[j]]);
+    [e.upf, e.dnf] = dplus(es, 2);
+    [e.upb, e.dnb] = dplus(es.slice().reverse(), 2);
+    if (e.road > 0) { e.upf = e.dnf = e.upb = e.dnb = 0; } // une montée sur route ne compte pas
+    e.zu = es[0]; e.zv = es[es.length - 1];
+    for (const z of es) { if (z < zlo) zlo = z; if (z > zhi) zhi = z; }
+    add(e.u, [i, e.v, true]); add(e.v, [i, e.u, false]);
+  });
+  g.zlo = zlo; g.zhi = zhi;
+  g.adj = adj;
+}
+
+function dijkstraAll(g, src) {
+  const dist = new Map([[src, 0]]), pq = new Heap(); pq.push(0, src);
+  while (pq.size) {
+    const [d, u] = pq.pop();
+    if (d > dist.get(u)) continue;
+    for (const [ei, v] of g.adj.get(u) || []) {
+      const nd = d + g.edges[ei].len;
+      if (nd < (dist.has(v) ? dist.get(v) : Infinity)) { dist.set(v, nd); pq.push(nd, v); }
+    }
+  }
+  return dist;
+}
+
+function pathAvoid(g, src, dst, blocked, used, rw) {
+  const dist = new Map([[src, 0]]), prev = new Map(), pq = new Heap(); pq.push(0, src);
+  while (pq.size) {
+    const [d, u0] = pq.pop(); let u = u0;
+    if (u === dst) {
+      const seq = [];
+      while (u !== src) { const [pu, ei, fw] = prev.get(u); seq.push([ei, fw]); u = pu; }
+      return [d, seq.reverse()];
+    }
+    if (d > dist.get(u)) continue;
+    for (const [ei, v, fw] of g.adj.get(u) || []) {
+      if (used.has(ei) || (blocked.has(v) && v !== dst)) continue;
+      const nd = d + g.edges[ei].len + (rw || 0) * g.edges[ei].road;
+      if (nd < (dist.has(v) ? dist.get(v) : Infinity)) { dist.set(v, nd); prev.set(v, [u, ei, fw]); pq.push(nd, v); }
+    }
+  }
+  return null;
+}
+
+function pathPref(g, src, dst, cnt, ban, rw, cells) {
+  // Plus court chemin retour ; un tronçon déjà parcouru coûte le double (on préfère l'inédit).
+  const dist = new Map([[src, 0]]), prev = new Map(), pq = new Heap(); pq.push(0, src);
+  while (pq.size) {
+    const [d, u0] = pq.pop(); let u = u0;
+    if (u === dst) {
+      const seq = [];
+      while (u !== src) { const [pu, ei, fw] = prev.get(u); seq.push([ei, fw]); u = pu; }
+      return seq.reverse();
+    }
+    if (d > dist.get(u)) continue;
+    for (const [ei, v, fw] of g.adj.get(u) || []) {
+      if (ei === ban && u === src) continue; // pas de demi-tour
+      let m = cnt.get(ei) ? 3 : 1; // un tronçon déjà parcouru coûte le triple
+      if (m === 1 && cells) { let nw = 0; const cs = g.edges[ei].cells; for (const k of cs) if (!cells.has(k)) nw++; if (nw > cs.length / 2) m = 0.8; } // en retour, on passe volontiers par un secteur inexploité
+      const nd = d + g.edges[ei].len * m + (rw || 0) * g.edges[ei].road;
+      if (nd < (dist.has(v) ? dist.get(v) : Infinity)) { dist.set(v, nd); prev.set(v, [u, ei, fw]); pq.push(nd, v); }
+    }
+  }
+  return null;
+}
+
+// D+ « hors route » : sur un tronçon de route, l'altitude est figée, donc ni montée ni descente comptées.
+function evalSeq(g, seq) {
+  const es = [], all = [], cnt = new Map(); let len = 0, road = 0, rep = 0, off = 0;
+  for (const [ei, fw] of seq) {
+    const e = g.edges[ei], p = e.prof.map(x => x[1]), q = fw ? p : p.slice().reverse();
+    for (const z of q) all.push(z);
+    if (e.road > 0) { for (let k = 0; k < q.length; k++) es.push(q[0] + off); off += q[0] - q[q.length - 1]; }
+    else for (const z of q) es.push(z + off);
+    len += e.len; road += e.road;
+    const c = cnt.get(ei) || 0; if (c > 0) rep += e.len; cnt.set(ei, c + 1);
+  }
+  const [up, dn] = dplus(es, 3), [upT] = dplus(all, 3);
+  return [up, dn, len, road, rep, upT];
+}
+
+// Supprime les aller-retour : quand un tronçon est suivi immédiatement du même tronçon en sens inverse,
+// les deux sont annulés. Une branche entière parcourue à l'aller puis au retour disparaît ainsi du tracé.
+// Nombre de croisements : combien de fois le tracé repasse par un point où il est déjà passé (hors arrivée au départ).
+function crossCount(g, seq) {
+  const c = new Map(); let n = 0;
+  for (let i = 0; i < seq.length - 1; i++) {
+    const [ei, fw] = seq[i], v = fw ? g.edges[ei].v : g.edges[ei].u;
+    const k = (c.get(v) || 0) + 1; c.set(v, k); if (k > 1) n++;
+  }
+  return n;
+}
+
+// Retire les détours qui rapportent peu : un détour est un morceau de tracé qui repart d'un point
+// pour y revenir (comme le tour d'une île plate). S'il donne bien moins de D+ par mètre que le reste
+// de la boucle, on le supprime : le tracé reste continu, il est juste plus court.
+function polish(g, seq) {
+  for (let guard = 0; guard < 20 && seq.length > 3; guard++) {
+    const n = seq.length, nodes = [seq[0][1] ? g.edges[seq[0][0]].u : g.edges[seq[0][0]].v];
+    const pu = [0], pl = [0];
+    for (let i = 0; i < n; i++) {
+      const [ei, fw] = seq[i], e = g.edges[ei];
+      nodes.push(fw ? e.v : e.u);
+      pu.push(pu[i] + (fw ? e.upf : e.upb)); pl.push(pl[i] + e.len);
+    }
+    const dens = pl[n] > 0 ? pu[n] / pl[n] : 0;
+    const last = new Map(); nodes.forEach((v, i) => last.set(v, i));
+    let best = null;
+    for (let i = 0; i < n; i++) {
+      const j = last.get(nodes[i]);
+      if (j <= i || (i === 0 && j === n)) continue; // pas de retour au même point, ou boucle entière
+      const len = pl[j] - pl[i], d = len > 0 ? (pu[j] - pu[i]) / len : 0;
+      if (len > 100 && d < 0.5 * dens && (!best || d < best.d)) best = { i, j, d };
+    }
+    if (!best) break;
+    seq = seq.slice(0, best.i).concat(seq.slice(best.j));
+  }
+  return seq;
+}
+
+function cancelSpurs(seq) {
+  const out = [];
+  for (const s of seq) {
+    const t = out[out.length - 1];
+    if (t && t[0] === s[0] && t[1] !== s[1]) out.pop(); else out.push(s);
+  }
+  return out;
+}
+
+// Étendue : mesure à quel point un tracé occupe la zone au lieu de tourner dans le même secteur.
+// Deux idées : (1) combien de carrés de 250 m il traverse par rapport à sa longueur,
+// (2) jusqu'où il s'éloigne du départ par rapport à ce que sa longueur et la zone permettent.
+const CELL = 250;
+function prepSpread(g) {
+  if (g._sp) return g._sp;
+  const c0 = g.coord.get(g.start), kx = 111320 * Math.cos(c0[0] * Math.PI / 180), nr = new Map();
+  const rOf = n => {
+    let r = nr.get(n);
+    if (r === undefined) { const c = g.coord.get(n); r = Math.hypot((c[1] - c0[1]) * kx, (c[0] - c0[0]) * 111320); nr.set(n, r); }
+    return r;
+  };
+  const cellOf = n => {
+    const c = g.coord.get(n);
+    return (Math.floor((c[1] - c0[1]) * kx / CELL) + 512) * 1024 + Math.floor((c[0] - c0[0]) * 111320 / CELL) + 512;
+  };
+  const xyOf = n => { const c = g.coord.get(n); return [(c[1] - c0[1]) * kx, (c[0] - c0[0]) * 111320]; };
+  const NS = 8; // secteurs de 45° autour du départ
+  const secOf = n => { const [x, y] = xyOf(n); return Math.floor((Math.atan2(y, x) + Math.PI) / (2 * Math.PI) * NS) % NS; };
+  for (const e of g.edges) {
+    const cs = new Set(); let rm = 0, mask = 0;
+    for (const n of e.nodes) { cs.add(cellOf(n)); const r = rOf(n); if (r > rm) rm = r; if (r > 400) mask |= 1 << secOf(n); }
+    e.cells = [...cs]; e.rmax = rm; e.sec = mask;
+  }
+  g._sp = { rOf, xyOf, startCell: cellOf(g.start) };
+  return g._sp;
+}
+
+function spreadOf(g, seq, len) {
+  prepSpread(g);
+  const cs = new Set(); let rm = 0, mask = 0;
+  for (const [ei] of seq) { const e = g.edges[ei]; for (const k of e.cells) cs.add(k); if (e.rmax > rm) rm = e.rmax; mask |= e.sec; }
+  let nsec = 0; for (let m = mask; m; m &= m - 1) nsec++;
+  const ang = Math.min(1, nsec / 5);
+  const eff = Math.min(1, cs.size * CELL / Math.max(len, 1));
+  const ext = Math.min(1, rm / Math.max(1, Math.min(g.R || Infinity, len / 2)));
+  return { v: 0.3 * eff + 0.3 * ext + 0.4 * ang, eff, ext, ang, nsec, rmax: rm, n: cs.size };
+}
+
+const REP_W = 1.0; // coût d'un mètre repassé dans le choix des tronçons
+
+// Cherche des boucles qui atteignent le D+ visé et garde, pour chaque longueur (par tranche
+// de 250 m), la meilleure. Le curseur de distance de l'interface parcourt ces variantes.
+function makeSearcher(g, targetUp, roadW, repFrac, Lcap, Lmin, spreadSet, roadMax, cross) {
+  Lmin = Lmin || 0; spreadSet = spreadSet || 0; roadMax = roadMax || 1;
+  const RW = 1.5; // en retour, un mètre de route compte comme 2,5 mètres de chemin
+  const SP = prepSpread(g), rOf = SP.rOf, xyOf = SP.xyOf;
+  const adj = g.adj, E = g.edges, start = g.start, strict = !(repFrac > 0);
+  if (!adj.has(start)) throw new Error("Le point de départ n'est relié à aucun chemin.");
+  const back = dijkstraAll(g, start), rnd = mulberry32(7);
+  const temps = [0.4, 0.8, 1.2, 2, 3.5];
+  const S = { pool: new Map(), bestUpSeq: null, bestUpVal: -1, it: 0, found: 0 };
+
+  function tryFinish(cur, visited, cnt, dist, rep, lastEi, cells) {
+    if (strict) {
+      const blocked = new Set(visited); blocked.delete(start); blocked.delete(cur);
+      let r = pathAvoid(g, cur, start, blocked, new Set(cnt.keys()), RW);
+      if (!r && cross) r = pathAvoid(g, cur, start, new Set(), new Set(cnt.keys()), RW); // secours : retour qui recoupe le tracé, sans jamais le reprendre
+      if (!r) return null;
+      let rl = 0; for (const [ei] of r[1]) rl += E[ei].len;
+      return dist + rl <= Lcap ? r[1] : null;
+    }
+    const ret = pathPref(g, cur, start, cnt, lastEi, RW, cells);
+    if (!ret) return null;
+    let len = 0, rp = rep; const c2 = new Map(cnt);
+    for (const [ei] of ret) { const L = E[ei].len, c = c2.get(ei) || 0; len += L; if (c > 0) rp += L; c2.set(ei, c + 1); }
+    return dist + len <= Lcap && rp <= repFrac * (dist + len) + 150 ? ret : null;
+  }
+
+  S.step = function () {
+    S.it++;
+    const temp = temps[Math.floor(rnd() * temps.length)];
+    const sw = spreadSet * [1, 0.6, 0.3][Math.floor(rnd() * 3)]; // intensité variable d'une boucle à l'autre : garde de la variété
+    let cur = start, dist = 0, rep = 0, upEst = 0, ok = 0, n = 0, lastEi = -1, roadM = 0;
+    const visited = new Set([start]), cnt = new Map(), seq = [], cellSet = new Set([SP.startCell]);
+    let secMask = 0; const th = rnd() * 2 * Math.PI, hx = Math.cos(th), hy = Math.sin(th); // cap visé par cette boucle : chaque essai explore une direction différente
+    const attempt = () => {
+      const ret = tryFinish(cur, visited, cnt, dist, rep, lastEi, cellSet);
+      if (!ret) return false;
+      let full = cancelSpurs(seq.concat(ret));
+      const pol = polish(g, full);
+      if (pol.length !== full.length) { let pl = 0; for (const [ei] of pol) pl += E[ei].len; if (pl >= Lmin) full = pol; } // le détour ne saute que si la distance minimale reste respectée
+      if (full.length < 2) return false;
+      const [up, dn, len, road, rp] = evalSeq(g, full);
+      if (len < Lmin) return false; // sous la distance minimale : on continue d'avancer
+      if (road > roadMax * len + 1) return false; // trop de route
+      if (up > S.bestUpVal) { S.bestUpVal = up; S.bestUpSeq = full; }
+      if (up < targetUp) return false;
+      S.found++;
+      const sp = spreadOf(g, full, len), nx = cross ? crossCount(g, full) : 0, base = Math.max(up - roadW * road - REP_W * rp, 0.1) * Math.pow(0.3, nx); // chaque croisement pèse lourd : on n'en garde que faute de mieux
+      const key = Math.round(len / 250), q = base * (1 - spreadSet + spreadSet * sp.v), old = S.pool.get(key);
+      if (!old || q > old.q) S.pool.set(key, { seq: full, len, up, dn, road, rp, q, sp: sp.v, nx });
+      return true;
+    };
+    for (;;) {
+      const cands = [];
+      for (const [ei, v, fw] of adj.get(cur)) {
+        const e = E[ei], L = e.len, b = back.get(v), c = cnt.get(ei) || 0;
+        if (b === undefined || dist + L + b >= Lcap) continue;
+        if (ei === lastEi) continue; // jamais de demi-tour sur le tronçon qu'on vient de parcourir
+        if (e.road > 0 && roadM + e.road > roadMax * (dist + L) + 300) continue; // plafond de route
+        let s;
+        if (c === 0) {
+          if (strict && (v === start || (!cross && visited.has(v)))) continue;
+          const up = fw ? e.upf : e.upb, dn = fw ? e.dnf : e.dnb;
+          s = 1.5 * (up + 0.4 * dn - roadW * e.road) / Math.max(L, 40) * 100;   // le dénivelé par mètre parcouru : un tronçon plat vaut peu
+          if (dist < 0.55 * Lcap) s += 7 * (((fw ? e.zv : e.zu) - g.zlo) / Math.max(g.zhi - g.zlo, 1)); // attiré par les points hauts de la zone
+          if (sw > 0) {
+            let nw = 0; for (const k of e.cells) if (!cellSet.has(k)) nw++;
+            s += sw * 10 * (2 * nw / e.cells.length - 1);                       // préfère les secteurs pas encore visités
+            if (dist < 0.2 * Lcap) {
+              const a = xyOf(cur), b = xyOf(v);
+              s += sw * 3 * ((b[0] - a[0]) * hx + (b[1] - a[1]) * hy) / Math.max(L, 40); // au début, file vers le cap tiré au sort
+            }
+            if (e.sec & ~secMask) s += sw * 10; // entre dans un secteur du compas pas encore visité
+          }
+          if (cross && visited.has(v)) s -= 40; // recouper un chemin reste possible, mais très déconseillé
+        } else {
+          if (strict || rep + L > repFrac * (dist + L) + 150) continue;
+          s = -(REP_W * L + roadW * e.road) / Math.max(L, 40) * 100;
+        }
+        cands.push([s, ei, v, fw, L, c]);
+      }
+      if (!cands.length) break;
+      let mx = -Infinity; for (const c of cands) if (c[0] > mx) mx = c[0];
+      const ws = cands.map(c => Math.exp((c[0] - mx) / (6 * temp)));
+      let tot = 0; for (const w of ws) tot += w;
+      let r = rnd() * tot, k = 0;
+      for (; k < ws.length - 1; k++) { r -= ws[k]; if (r <= 0) break; }
+      const [, ei, v, fw, L, c] = cands[k];
+      seq.push([ei, fw]); cnt.set(ei, c + 1); visited.add(v); dist += L; cur = v; n++; lastEi = ei; roadM += E[ei].road;
+      for (const k of E[ei].cells) cellSet.add(k);
+      secMask |= E[ei].sec;
+      if (c > 0) rep += L; else upEst += fw ? E[ei].upf : E[ei].upb;
+      if (upEst >= 0.6 * targetUp && (ok === 0 || n % 2 === 0) && attempt()) ok++;
+    }
+    if (!ok && seq.length) attempt();
+  };
+  S.range = () => { let a = Infinity, b = 0; for (const c of S.pool.values()) { if (c.len < a) a = c.len; if (c.len > b) b = c.len; } return [a, b]; };
+  S.list = () => [...S.pool.values()].sort((x, y) => x.len - y.len);
+  return S;
+}
+
+function routePoints(g, seq) {
+  const pts = [];
+  for (const [ei, fw] of seq) {
+    const e = g.edges[ei], ds = e.prof.map(p => p[0]), zs = e.prof.map(p => p[1]);
+    const n = e.nodes.length;
+    for (let t = 0; t < n; t++) {
+      const i = fw ? t : n - 1 - t, d = e.cum[i];
+      let j = 0; while (j < ds.length && ds[j] < d) j++;
+      let z;
+      if (j <= 0) z = zs[0];
+      else if (j >= ds.length) z = zs[zs.length - 1];
+      else { const f = (d - ds[j - 1]) / ((ds[j] - ds[j - 1]) || 1); z = zs[j - 1] + f * (zs[j] - zs[j - 1]); }
+      const c = g.coord.get(e.nodes[i]), last = pts[pts.length - 1];
+      if (last && last[0] === c[0] && last[1] === c[1]) continue;
+      pts.push([c[0], c[1], Math.round(z * 10) / 10]);
+    }
+  }
+  return pts;
+}
+
+function toGpx(pts) {
+  const rows = pts.map(p => '<trkpt lat="' + p[0].toFixed(6) + '" lon="' + p[1].toFixed(6) + '"><ele>' + p[2].toFixed(1) + '</ele></trkpt>').join('');
+  return '<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="trail-dplus" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>Boucle trail D+</name><trkseg>' + rows + '</trkseg></trk></gpx>';
+}
+
+function summarize(g, seq) {
+  const pts = routePoints(g, seq), [up, dn, len, road, rep, upT] = evalSeq(g, seq), sp = spreadOf(g, seq, len);
+  const prof = []; let d = 0;
+  pts.forEach((p, i) => { if (i) d += hav(pts[i - 1][0], pts[i - 1][1], p[0], p[1]); prof.push([d / 1000, p[2]]); });
+  const step = Math.max(1, Math.floor(prof.length / 300));
+  const zs = pts.map(p => p[2]);
+  const cnt = new Map(); for (const [ei] of seq) cnt.set(ei, (cnt.get(ei) || 0) + 1);
+  const repLines = [];
+  for (const [ei, c] of cnt) if (c > 1) repLines.push(routePoints(g, [[ei, true]]).map(p => [p[0], p[1]]));
+  return {
+    points: pts, profile: prof.filter((_, i) => i % step === 0), gpx: toGpx(pts), repLines,
+    stats: { km: +(len / 1000).toFixed(1), dplus: Math.round(up), dplusTotal: Math.round(upT), dminus: Math.round(dn),
+             road: len ? +(100 * road / len).toFixed(1) : 0, rep: len ? +(100 * rep / len).toFixed(1) : 0,
+             repKm: +(rep / 1000).toFixed(2), cross: crossCount(g, seq), spread: Math.round(100 * sp.v), rmaxKm: +(sp.rmax / 1000).toFixed(1), zmin: Math.round(Math.min(...zs)), zmax: Math.round(Math.max(...zs)) }
+  };
+}
+function resampleRef(pts, step) {
+  let dist = 0, acc = 0; const rs = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const d = hav(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]);
+    dist += d; acc += d;
+    if (acc >= step) { rs.push(pts[i]); acc = 0; }
+  }
+  const l = pts[pts.length - 1];
+  if (rs[rs.length - 1] !== l) rs.push(l);
+  return { dist, rs };
+}
+// Interroge plusieurs serveurs Overpass en même temps : le premier qui répond gagne.
+function raceOverpass(urls, q, timeoutMs, fetchFn) {
+  return new Promise((resolve, reject) => {
+    const ctrls = [], errs = []; let left = urls.length, done = false;
+    urls.forEach((u, i) => {
+      const c = new AbortController(); ctrls.push(c);
+      const t = setTimeout(() => c.abort(), timeoutMs);
+      fetchFn(u, { method: 'POST', body: 'data=' + encodeURIComponent(q), signal: c.signal,
+                   headers: { 'Content-Type': 'application/x-www-form-urlencoded' } })
+        .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(j => {
+          if (j.remark && !(j.elements && j.elements.length)) throw new Error('serveur surchargé');
+          clearTimeout(t);
+          if (done) return;
+          done = true; ctrls.forEach((x, k) => { if (k !== i) x.abort(); });
+          resolve(j);
+        })
+        .catch(e => {
+          clearTimeout(t);
+          errs[i] = (e && e.name === 'AbortError') ? 'délai dépassé' : (e && e.message) || 'erreur';
+          if (--left === 0 && !done) reject(new Error(errs.join(' / ')));
+        });
+    });
+  });
+}
+// CORE-END
+
+// ---------------------------------------------------------------- réseau
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter', 'https://overpass.openstreetmap.fr/api/interpreter'];
+const elevCache = new Map();
+const CACHE_KEY = 'trail_elev_v1';
+try { for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem(CACHE_KEY) || '{}'))) elevCache.set(k, v); } catch (e) {}
+function saveElevCache() {
+  try {
+    if (elevCache.size > 60000) elevCache.clear();
+    localStorage.setItem(CACHE_KEY, JSON.stringify(Object.fromEntries(elevCache)));
+  } catch (e) {}
+}
+
+async function fetchOSM(lat, lon, radius) {
+  const dLat = radius / 111320, dLon = radius / (111320 * Math.cos(lat * Math.PI / 180));
+  const bbox = [lat - dLat, lon - dLon, lat + dLat, lon + dLon].map(x => x.toFixed(6)).join(',');
+  const q = '[out:json][timeout:40];way["highway"~"^(path|track|footway|bridleway|cycleway|pedestrian|steps|residential|unclassified|tertiary|secondary|service|living_street|tertiary_link|secondary_link)$"](' + bbox + ');out geom qt;';
+  try { return await raceOverpass(OVERPASS, q, 45000, fetch); }
+  catch (e) { throw new Error('OpenStreetMap ne répond pas (' + e.message + '). Réessaie dans une minute, ou réduis la zone.'); }
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let OTD_GAP = 1100;
+
+async function fetchJson(url, ms) {
+  const c = new AbortController(), t = setTimeout(() => c.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: c.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } catch (e) { throw new Error(e.name === 'AbortError' ? 'délai dépassé' : e.message); }
+  finally { clearTimeout(t); }
+}
+
+// L'IGN accepte environ 5 requêtes par seconde : toutes les requêtes passent par une même file.
+let IGN_GAP = 260, ignNext = 0;
+async function ignSlot() {
+  const now = performance.now(), t = Math.max(now, ignNext);
+  ignNext = t + IGN_GAP;
+  if (t > now) await sleep(t - now);
+}
+
+async function ignBatch(pts) {
+  const p = new URLSearchParams({ lon: pts.map(x => x[1].toFixed(5)).join('|'), lat: pts.map(x => x[0].toFixed(5)).join('|'),
+    resource: 'ign_rge_alti_wld', zonly: 'true' });
+  let err;
+  for (let k = 0; k < 6; k++) {
+    await ignSlot();
+    try {
+      const j = await fetchJson('https://data.geopf.fr/altimetrie/1.0/calcul/alti/rest/elevation.json?' + p, 15000);
+      return j.elevations.map(v => (v === null || v < -1000) ? null : +v);
+    } catch (e) {
+      err = e;
+      if (!/429|502|503|504|délai|fetch/.test(e.message) && k >= 1) break; // erreur durable : on abandonne
+      const pause = 1000 * (k + 1);
+      ignNext = Math.max(ignNext, performance.now() + pause); // tout le monde ralentit
+      await sleep(pause);
+    }
+  }
+  throw err;
+}
+
+// Service de secours : une seule requête à la fois, une par seconde au maximum.
+let otdChain = Promise.resolve();
+function otdBatch(pts) {
+  const run = otdChain.then(async () => {
+    const loc = pts.map(x => x[0].toFixed(5) + ',' + x[1].toFixed(5)).join('|');
+    let err;
+    for (let k = 0; k < 3; k++) {
+      try {
+        const j = await fetchJson('https://api.opentopodata.org/v1/eudem25m?locations=' + encodeURIComponent(loc), 20000);
+        await sleep(OTD_GAP);
+        return j.results.map(x => x.elevation);
+      } catch (e) { err = e; await sleep(1500 * (k + 1)); }
+    }
+    throw err;
+  });
+  otdChain = run.catch(() => {});
+  return run;
+}
+
+async function fetchElevations(samples, onProgress) {
+  const out = new Map(), todo = [];
+  for (const [id, c] of samples) {
+    const k = c[0].toFixed(5) + ',' + c[1].toFixed(5);
+    if (elevCache.has(k)) out.set(id, elevCache.get(k)); else todo.push(id);
+  }
+  const B = 150, batches = [];
+  for (let i = 0; i < todo.length; i += B) batches.push(todo.slice(i, i + B));
+  let done = 0, next = 0, ignErr = '', ignOff = false, failure = null; // ignOff : l'IGN a échoué, on passe au secours
+  async function worker() {
+    try {
+      while (next < batches.length && !failure) {
+        const ids = batches[next++], pts = ids.map(i => samples.get(i));
+        let vals = ids.map(() => null);
+        if (!ignOff) { try { vals = await ignBatch(pts); } catch (e) { ignErr = e.message; ignOff = true; } }
+        const miss = vals.map((v, j) => v === null ? j : -1).filter(j => j >= 0);
+        for (let s = 0; s < miss.length; s += 100) {
+          const sub = miss.slice(s, s + 100);
+          let got;
+          try { got = await otdBatch(sub.map(j => pts[j])); }
+          catch (e) { throw new Error("Service d'altitude surchargé (IGN : " + (ignErr || 'ok') + ' ; secours : ' + e.message + '). Relance dans une minute : les altitudes déjà récupérées sont conservées.'); }
+          sub.forEach((j, q) => { vals[j] = got[q]; });
+        }
+        ids.forEach((id, j) => {
+          if (vals[j] === null || vals[j] === undefined) throw new Error("Altitude introuvable pour une partie de la zone.");
+          out.set(id, vals[j]);
+          const c = samples.get(id); elevCache.set(c[0].toFixed(5) + ',' + c[1].toFixed(5), vals[j]);
+        });
+        done += ids.length; onProgress(done, todo.length);
+        if (next % 8 === 0) saveElevCache();
+      }
+    } catch (e) { failure = failure || e; }
+  }
+  try { await Promise.all([worker(), worker(), worker()]); }
+  finally { saveElevCache(); }
+  if (failure) throw failure;
+  return out;
+}
+
+let stopRequested = false;
+
+async function compute(lat, lon, targetUp, roadW, seconds, radiusKm, repFrac, minLen, maxLen, spread, roadMax, cross, setMsg, onSearch) {
+  const T0 = performance.now();
+  const el = () => Math.round((performance.now() - T0) / 1000) + ' s';
+  const radius = Math.round(radiusKm * 1000), Lcap = Math.min(60000, maxLen);
+  setMsg('1/3 Chemins autour du départ (rayon ' + radiusKm + ' km)…');
+  const tick = setInterval(() => {
+    const s = Math.round((performance.now() - T0) / 1000);
+    setMsg('1/3 Chemins autour du départ (rayon ' + radiusKm + ' km) : ' + s + ' s' + (s > 12 ? ' (serveur lent, j\'essaie plusieurs serveurs…)' : ''));
+  }, 1000);
+  let osm;
+  try { osm = await fetchOSM(lat, lon, radius); } finally { clearInterval(tick); }
+  setMsg('1/3 Tri des chemins (' + el() + ')…');
+  await new Promise(r => setTimeout(r));
+  const g = buildGraph(osm, lat, lon, radiusKm >= 12 ? 130 : radiusKm >= 8 ? 100 : 80, radius * 1.5, true); // impasses toujours retirées
+  setMsg('2/3 ' + g.samples.size + ' altitudes à récupérer (' + el() + ')…');
+  const ele = await fetchElevations(g.samples, (a, b) => setMsg('2/3 Altitudes : ' + a + ' / ' + b + ' (' + el() + ')'));
+  attachElevations(g, ele);
+  g.R = radius;
+  const S = makeSearcher(g, targetUp, roadW, repFrac, Lcap, minLen, spread, roadMax, cross);
+  stopRequested = false; onSearch(true);
+  const t0 = performance.now(); let last = t0;
+  while (!stopRequested && performance.now() - t0 < seconds * 1000) {
+    S.step();
+    if (performance.now() - last > 60) {
+      last = performance.now();
+      const left = Math.max(0, Math.round(seconds - (last - t0) / 1000));
+      const [a, b] = S.range();
+      setMsg('3/3 Recherche… ' + S.found + ' boucles valides' + (S.pool.size ? ' (de ' + (a / 1000).toFixed(1) + ' à ' + (b / 1000).toFixed(1) + ' km)' : '') + ', encore ' + left + ' s');
+      await new Promise(r => setTimeout(r));
+    }
+  }
+  onSearch(false);
+  const list = S.list();
+  if (!list.length) {
+    if (!S.bestUpSeq) throw new Error('Aucune boucle trouvée entre ' + (minLen / 1000) + ' et ' + (maxLen / 1000) + ' km. Élargis la plage de distance, augmente la part de route tolérée, change le départ ou allonge le temps de calcul.');
+    return { reached: false, startMoved: Math.round(g.startDist), list: [{}], render: () => summarize(g, S.bestUpSeq) };
+  }
+  return { reached: true, startMoved: Math.round(g.startDist), list, render: i => summarize(g, list[i].seq) };
+}
+
+// ------------------------------------------------------------- interface
+const $ = id => document.getElementById(id);
+if (!window.L) {
+  $('map').innerHTML = '<p style="padding:16px">La carte ne s\'est pas chargée (réseau ou bloqueur de publicités). Recharge la page ou change de réseau (Wi-Fi / 4G).</p>';
+  throw new Error('Leaflet indisponible');
+}
+const map = L.map('map', { zoomControl: false }).setView([46.6, 2.5], 6);
+L.control.zoom({ position: 'topright' }).addTo(map);
+const topoLayer = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', { maxZoom: 17,
+  attribution: '© OpenStreetMap, SRTM | © OpenTopoMap' }).addTo(map);
+// Fond de secours : si les tuiles topographiques ne s'affichent pas, on passe sur la carte standard.
+let tileErrs = 0, usingFallback = false;
+topoLayer.on('tileerror', () => {
+  if (usingFallback || ++tileErrs < 4) return;
+  usingFallback = true; map.removeLayer(topoLayer);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+});
+let marker = null, line = null, repLayer = null, last = null, ref = null, refLine = null;
+
+function setStart(ll) {
+  if (marker) marker.setLatLng(ll); else marker = L.marker(ll).addTo(map);
+  $('go').disabled = false;
+  $('coords').textContent = 'Départ : ' + ll.lat.toFixed(5) + ', ' + ll.lng.toFixed(5);
+}
+map.on('click', e => setStart(e.latlng));
+$('loc').onclick = () => {
+  if (!navigator.geolocation) { $('msg').textContent = 'Position indisponible.'; return; }
+  navigator.geolocation.getCurrentPosition(p => {
+    const ll = L.latLng(p.coords.latitude, p.coords.longitude); setStart(ll); map.setView(ll, 13);
+  }, () => { $('msg').className = 'err'; $('msg').textContent = "Position refusée : autorise-la dans les réglages du navigateur."; });
+};
+
+function drawProfile(pr) {
+  const c = $('prof'); c.hidden = false;
+  const w = c.width = c.clientWidth * 2, h = c.height = 220, ctx = c.getContext('2d');
+  const xs = pr.map(p => p[0]), zs = pr.map(p => p[1]);
+  const zmin = Math.min(...zs), zmax = Math.max(...zs), xm = Math.max(...xs);
+  const X = x => 10 + (w - 20) * x / xm, Y = z => h - 26 - (h - 46) * (z - zmin) / ((zmax - zmin) || 1);
+  ctx.clearRect(0, 0, w, h);
+  ctx.beginPath(); ctx.moveTo(X(xs[0]), h - 26);
+  pr.forEach(p => ctx.lineTo(X(p[0]), Y(p[1])));
+  ctx.lineTo(X(xm), h - 26); ctx.closePath();
+  ctx.fillStyle = 'rgba(194,65,12,.25)'; ctx.fill();
+  ctx.beginPath(); pr.forEach((p, i) => i ? ctx.lineTo(X(p[0]), Y(p[1])) : ctx.moveTo(X(p[0]), Y(p[1])));
+  ctx.strokeStyle = '#c2410c'; ctx.lineWidth = 3; ctx.stroke();
+  ctx.fillStyle = getComputedStyle(document.body).color; ctx.font = '22px system-ui';
+  ctx.fillText(Math.round(zmax) + ' m', 10, 20); ctx.fillText(Math.round(zmin) + ' m', 10, h - 4);
+  ctx.fillText(xm.toFixed(1) + ' km', w - 90, h - 4);
+}
+
+async function loadRef(file) {
+  const doc = new DOMParser().parseFromString(await file.text(), 'application/xml');
+  const pts = [...doc.getElementsByTagName('trkpt')].map(n => [+n.getAttribute('lat'), +n.getAttribute('lon')]);
+  if (pts.length < 10) throw new Error('GPX illisible : aucune trace trouvée.');
+  const { dist, rs } = resampleRef(pts, 80);
+  const samples = new Map(rs.map((p, i) => [i, p]));
+  const ele = await fetchElevations(samples, (a, b) => { $('msg').textContent = 'Mesure de ta sortie : altitudes ' + a + ' / ' + b; });
+  const [up, dn] = dplus(rs.map((_, i) => ele.get(i)), 3);
+  return { dist, up, dn, pts };
+}
+
+$('gpx').onchange = async () => {
+  const f = $('gpx').files[0];
+  if (refLine) { map.removeLayer(refLine); refLine = null; }
+  ref = null;
+  if (!f) { $('msg').textContent = ''; return; }
+  $('msg').className = ''; $('msg').textContent = 'Lecture de ta sortie…';
+  try {
+    ref = await loadRef(f);
+    refLine = L.polyline(ref.pts, { color: '#2563eb', weight: 3, dashArray: '6 6' }).addTo(map);
+    map.fitBounds(refLine.getBounds(), { padding: [30, 30] });
+    setStart(L.latLng(ref.pts[0][0], ref.pts[0][1]));
+    $('dp').value = Math.ceil(ref.up);
+    $('kmax').value = Math.ceil(ref.dist * 1.03 / 100) / 10;
+    $('kmin').value = Math.floor(ref.dist * 0.85 / 500) / 2;
+    updZone();
+    $('msg').textContent = 'Ta sortie : ' + (ref.dist / 1000).toFixed(1) + ' km, D+ ' + Math.round(ref.up) + ' m (mesuré comme l\'outil). J\'ai réglé la distance entre ' + $('kmin').value + ' et ' + $('kmax').value + ' km (modifiable). Lance la recherche : elle cherchera plus de D+ dans cette plage.';
+  } catch (e) { ref = null; $('msg').className = 'err'; $('msg').textContent = e.message; }
+};
+
+// La zone de recherche est un rayon égal à la moitié de la distance max : une boucle de L km
+// ne peut pas s'éloigner de plus de L/2 km du départ.
+function zoneKm() { return Math.max(1, (+$('kmax').value || 0) / 2); }
+function updZone() {
+  const r = zoneKm();
+  $('zonehint').textContent = 'Zone de recherche : rayon de ' + (Math.round(r * 10) / 10) + ' km autour du départ (distance max ÷ 2).' +
+    (r > 10 ? ' Zone très grande : le premier calcul sera long.' : '');
+}
+$('kmax').addEventListener('input', updZone);
+updZone();
+
+let res = null;
+
+function show(i) {
+  const j = res.render(i); last = j;
+  if (line) map.removeLayer(line);
+  if (repLayer) map.removeLayer(repLayer);
+  repLayer = L.layerGroup(j.repLines.map(l => L.polyline(l, { color: '#f59e0b', weight: 9, opacity: .85 }))).addTo(map);
+  line = L.polyline(j.points.map(p => [p[0], p[1]]), { color: '#dc2626', weight: 4 }).addTo(map);
+  if (res.fit) { map.fitBounds(line.getBounds(), { padding: [30, 30] }); res.fit = false; }
+  $('s-km').textContent = j.stats.km; $('s-dp').textContent = j.stats.dplus;
+  $('s-dm').textContent = j.stats.dminus; $('s-rd').textContent = j.stats.road; $('s-rp').textContent = j.stats.rep;
+  $('dv').textContent = j.stats.km + ' km · D+ ' + j.stats.dplus + ' m';
+  $('stats').hidden = false; $('dl').hidden = false; drawProfile(j.profile);
+  return j;
+}
+
+$('go').onclick = async () => {
+  const kmin = +$('kmin').value, kmax = +$('kmax').value;
+  if (!(kmax > 0) || !(kmin >= 0) || kmin > kmax) { $('msg').className = 'err'; $('msg').textContent = 'La distance min doit être inférieure à la distance max : corrige les deux champs.'; return; }
+  const ll = marker.getLatLng(); let lock = null;
+  $('go').disabled = true; $('msg').className = ''; $('distbox').hidden = true;
+  try { if (navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); } catch (e) {}
+  try {
+    res = await compute(ll.lat, ll.lng, +$('dp').value, 0.3, +$('sec').value, zoneKm(), $('rep').value === '0x' ? 0 : +$('rep').value, kmin * 1000, kmax * 1000, +$('spread').value, 0.5, $('rep').value === '0x',
+      m => { $('msg').className = ''; $('msg').textContent = m; }, on => { $('stop').hidden = !on; });
+    res.fit = true;
+    const n = res.list.length;
+    let idx = 0;
+    if (res.reached) {
+      if (ref) res.list.forEach((c, k) => { if (c.up > res.list[idx].up) idx = k; });
+      else res.list.forEach((c, k) => { if (c.up / c.len > res.list[idx].up / res.list[idx].len) idx = k; }); // le plus de D+ par km
+    }
+    $('dist').max = n - 1; $('dist').value = idx;
+    const j = show(idx);
+    $('distbox').hidden = !(res.reached && n > 1);
+    if (!res.reached) {
+      $('msg').className = 'err';
+      $('msg').textContent = 'Dénivelé visé non atteint dans cette zone : voici la boucle avec le plus de D+ trouvée (' + j.stats.dplus + ' m). Essaie une zone plus large.';
+    } else {
+      $('msg').textContent = (ref ? 'Pour ' + j.stats.km + ' km : D+ ' + j.stats.dplus + ' m contre ' + Math.round(ref.up) + ' m sur ta sortie, routes comprises (' + (j.stats.dplus >= ref.up ? '+' : '') + Math.round(j.stats.dplus - ref.up) + ' m). ' : '') + (n > 1 ? n + ' variantes de ' + (res.list[0].len / 1000).toFixed(1) + ' à ' + (res.list[n - 1].len / 1000).toFixed(1) + ' km : déplace le curseur pour ajuster la distance. ' : '') +
+        'S\'éloigne jusqu\'à ' + j.stats.rmaxKm + ' km du départ. Altitude de ' + j.stats.zmin + ' à ' + j.stats.zmax + ' m.' + (j.stats.dplusTotal > j.stats.dplus ? ' D+ total avec les routes : ' + j.stats.dplusTotal + ' m.' : '') + (res.startMoved > 60 ? ' Départ déplacé de ' + res.startMoved + ' m, sur le chemin le plus proche d\'une boucle.' : '') + (j.stats.cross > 0 ? ' Croisements : ' + j.stats.cross + '.' : '') + (j.stats.repKm > 0 ? ' Parties repassées en jaune : ' + j.stats.repKm + ' km.' : '');
+    }
+  } catch (e) { $('msg').className = 'err'; $('msg').textContent = e.message; $('stop').hidden = true; }
+  if (lock) { try { lock.release(); } catch (e) {} }
+  $('go').disabled = false;
+};
+
+$('dist').oninput = () => { if (res) show(+$('dist').value); };
+
+$('stop').onclick = () => { stopRequested = true; };
+
+$('dl').onclick = async () => {
+  const file = new File([last.gpx], 'boucle-trail.gpx', { type: 'application/gpx+xml' });
+  try {
+    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: 'Boucle trail D+' }); return; }
+  } catch (e) { if (e.name === 'AbortError') return; }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file); a.download = 'boucle-trail.gpx'; a.click();
+};
+</script>
+</body>
+</html>
