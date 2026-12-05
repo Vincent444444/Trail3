@@ -16,3 +16,4 @@ https://vincent444444.github.io/Trail3/trail23.html
 https://vincent444444.github.io/Trail3/trail23.html
 https://vincent444444.github.io/Trail3/trail24.html
 https://vincent444444.github.io/Trail3/trail25.html
+https://vincent444444.github.io/Trail3/trail26.html
